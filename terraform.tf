@@ -1,5 +1,5 @@
 terraform {
-  # Desactive pour l'instant : state local sur mon Mac (phase 2)
+  /*
    cloud {
      organization = "devops-casa"
   
@@ -8,7 +8,7 @@ terraform {
        name    = "iac-project"
     }
   }
-
+  */
   required_providers {
     aws = {
       source  = "hashicorp/aws"
