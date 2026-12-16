@@ -38,3 +38,19 @@ output "phase1_private_ip" {
   description = "IP privee de l'EC2 phase 1"
   value       = aws_instance.web_poc.private_ip
 }
+
+
+output "ecr_repository_url" {
+  description = "URL du depot ECR"
+  value       = aws_ecr_repository.app.repository_url
+}
+
+output "docker_public_ip" {
+  description = "IP publique de l'EC2 Docker (phase 4)"
+  value       = aws_instance.docker_server.public_ip
+}
+
+output "docker_url" {
+  description = "URL de l'application conteneurisee (phase 4)"
+  value       = "http://${aws_instance.docker_server.public_ip}"
+}

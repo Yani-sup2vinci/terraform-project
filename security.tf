@@ -46,15 +46,6 @@ resource "aws_security_group" "db_sg" {
     security_groups = [aws_security_group.app_sg.id]
   }
 
-  # TEMPORAIRE : pour la migration depuis l'EC2 phase 1 (a supprimer apres)
-  ingress {
-    description     = "MySQL depuis EC2 phase 1 pour migration"
-    from_port       = 3306
-    to_port         = 3306
-    protocol        = "tcp"
-    security_groups = [aws_security_group.web_poc_sg.id]
-  }
-
   tags = {
     Name = "university-db-sg"
   }

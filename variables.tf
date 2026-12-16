@@ -64,3 +64,9 @@ variable "admin_cidr" {
   type        = string
   default     = "0.0.0.0/0"
 }
+
+variable "image_tag" {
+  description = "Tag de l'image Docker a deployer"
+  type        = string
+  default     = "latest"
+}
