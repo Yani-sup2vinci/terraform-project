@@ -64,6 +64,12 @@ variable "admin_cidr" {
   default     = "0.0.0.0/0"
 }
 
+variable "image_tag" {
+  description = "Tag de l'image Docker a deployer"
+  type        = string
+  default     = "latest"
+}
+
 variable "asg_min_size" {
   description = "Nombre minimum d'instances dans l'Auto Scaling Group"
   type        = number

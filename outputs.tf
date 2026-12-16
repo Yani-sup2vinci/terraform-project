@@ -22,3 +22,18 @@ output "secret_name" {
   description = "Nom du secret Secrets Manager"
   value       = aws_secretsmanager_secret.db.name
 }
+
+output "ecr_repository_url" {
+  description = "URL du depot ECR (Phase 4)"
+  value       = aws_ecr_repository.app.repository_url
+}
+
+output "docker_public_ip" {
+  description = "IP publique de l'EC2 Docker (Phase 4)"
+  value       = aws_instance.docker_server.public_ip
+}
+
+output "docker_url" {
+  description = "URL de l'application conteneurisee (Phase 4)"
+  value       = "http://${aws_instance.docker_server.public_ip}"
+}

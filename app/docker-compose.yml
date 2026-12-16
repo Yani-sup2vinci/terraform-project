@@ -1,0 +1,20 @@
+# Test LOCAL uniquement (les mots de passe sont les valeurs par defaut de l'app)
+services:
+  db:
+    image: mysql:8.0
+    command: --default-authentication-plugin=mysql_native_password
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpassword
+      MYSQL_DATABASE: STUDENTS
+      MYSQL_USER: nodeapp
+      MYSQL_PASSWORD: student12
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "8080:3000"   # le port de l'app passe par le conteneur db (reseau partage)
+
+  app:
+    build: .
+    network_mode: "service:db"   # localhost de l'app = le conteneur MySQL
+    depends_on:
+      - db

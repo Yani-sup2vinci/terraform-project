@@ -1,4 +1,5 @@
 .terraform/
+app/node_modules/
 .env
 *.tfstate*
 *.tfstate.*
