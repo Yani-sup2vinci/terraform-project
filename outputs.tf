@@ -3,25 +3,14 @@ output "vpc_id" {
   value       = aws_vpc.poc_vpc.id
 }
 
-output "web_public_ip" {
-  description = "Adresse IP publique de l'instance POC"
-  value       = aws_instance.web_poc.public_ip
-}
-
-output "web_url" {
-  description = "URL d'acces a l'application web"
-  value       = "http://${aws_instance.web_poc.public_ip}"
-}
-
-
-output "app_public_ip" {
-  description = "IP publique du serveur app (phase 2)"
-  value       = aws_instance.app_server.public_ip
+output "alb_dns_name" {
+  description = "Nom DNS de l'Application Load Balancer"
+  value       = aws_lb.app_alb.dns_name
 }
 
 output "app_url" {
-  description = "URL de l'application (phase 2)"
-  value       = "http://${aws_instance.app_server.public_ip}"
+  description = "URL publique de l'application web (Phase 3)"
+  value       = "http://${aws_lb.app_alb.dns_name}"
 }
 
 output "rds_address" {
@@ -34,23 +23,17 @@ output "secret_name" {
   value       = aws_secretsmanager_secret.db.name
 }
 
-output "phase1_private_ip" {
-  description = "IP privee de l'EC2 phase 1"
-  value       = aws_instance.web_poc.private_ip
-}
-
-
 output "ecr_repository_url" {
-  description = "URL du depot ECR"
+  description = "URL du depot ECR (Phase 4)"
   value       = aws_ecr_repository.app.repository_url
 }
 
 output "docker_public_ip" {
-  description = "IP publique de l'EC2 Docker (phase 4)"
+  description = "IP publique de l'EC2 Docker (Phase 4)"
   value       = aws_instance.docker_server.public_ip
 }
 
 output "docker_url" {
-  description = "URL de l'application conteneurisee (phase 4)"
+  description = "URL de l'application conteneurisee (Phase 4)"
   value       = "http://${aws_instance.docker_server.public_ip}"
 }

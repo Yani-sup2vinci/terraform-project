@@ -10,10 +10,16 @@ variable "vpc_cidr" {
   default     = "10.0.0.0/16"
 }
 
-variable "public_subnet_cidr" {
-  description = "Plage CIDR du sous-reseau public"
-  type        = string
-  default     = "10.0.1.0/24"
+variable "public_subnet_cidrs" {
+  description = "Plages CIDR des 2 sous-reseaux publics"
+  type        = list(string)
+  default     = ["10.0.1.0/24", "10.0.4.0/24"]
+}
+
+variable "private_subnet_cidrs" {
+  description = "Plages CIDR des 2 sous-reseaux prives (RDS)"
+  type        = list(string)
+  default     = ["10.0.2.0/24", "10.0.3.0/24"]
 }
 
 variable "instance_type" {
@@ -26,13 +32,6 @@ variable "key_name" {
   description = "Nom de la paire de cles SSH AWS"
   type        = string
   default     = "vockey"
-}
-
-
-variable "private_subnet_cidrs" {
-  description = "Plages CIDR des 2 sous-reseaux prives (RDS)"
-  type        = list(string)
-  default     = ["10.0.2.0/24", "10.0.3.0/24"]
 }
 
 variable "db_instance_class" {
@@ -69,4 +68,22 @@ variable "image_tag" {
   description = "Tag de l'image Docker a deployer"
   type        = string
   default     = "latest"
+}
+
+variable "asg_min_size" {
+  description = "Nombre minimum d'instances dans l'Auto Scaling Group"
+  type        = number
+  default     = 2
+}
+
+variable "asg_max_size" {
+  description = "Nombre maximum d'instances dans l'Auto Scaling Group"
+  type        = number
+  default     = 4
+}
+
+variable "asg_desired_capacity" {
+  description = "Nombre souhaite d'instances au demarrage"
+  type        = number
+  default     = 2
 }

@@ -1,15 +1,41 @@
-# Pare-feu du serveur d'application
-resource "aws_security_group" "app_sg" {
-  name        = "university-app-sg"
-  description = "HTTP public et SSH admin pour le serveur app"
+# Pare-feu de l'Application Load Balancer (point d'entree public HTTP)
+resource "aws_security_group" "alb_sg" {
+  name        = "university-alb-sg"
+  description = "Autorise le trafic HTTP entrant sur le Load Balancer"
   vpc_id      = aws_vpc.poc_vpc.id
 
   ingress {
-    description = "HTTP"
+    description = "HTTP public"
     from_port   = 80
     to_port     = 80
     protocol    = "tcp"
     cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "university-alb-sg"
+  }
+}
+
+# Pare-feu des instances EC2 de l'Auto Scaling Group
+resource "aws_security_group" "app_sg" {
+  name        = "university-app-sg"
+  description = "HTTP uniquement depuis ALB et SSH admin"
+  vpc_id      = aws_vpc.poc_vpc.id
+
+  ingress {
+    description     = "HTTP depuis ALB uniquement"
+    from_port       = 80
+    to_port         = 80
+    protocol        = "tcp"
+    security_groups = [aws_security_group.alb_sg.id]
   }
 
   ingress {
@@ -32,14 +58,14 @@ resource "aws_security_group" "app_sg" {
   }
 }
 
-# Pare-feu de la base : MySQL (3306) seulement depuis le serveur app
+# Pare-feu de la base RDS : MySQL (3306) uniquement depuis les instances de l'app
 resource "aws_security_group" "db_sg" {
   name        = "university-db-sg"
-  description = "MySQL accessible uniquement depuis le serveur app"
+  description = "MySQL accessible uniquement depuis les serveurs app"
   vpc_id      = aws_vpc.poc_vpc.id
 
   ingress {
-    description     = "MySQL depuis le serveur app"
+    description     = "MySQL depuis les instances app"
     from_port       = 3306
     to_port         = 3306
     protocol        = "tcp"

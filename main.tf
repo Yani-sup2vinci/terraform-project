@@ -2,6 +2,10 @@ provider "aws" {
   region = var.aws_region
 }
 
+locals {
+  public_azs = ["${var.aws_region}a", "${var.aws_region}b"]
+}
+
 # Recherche de l'AMI Ubuntu 22.04 LTS (Jammy Jellyfish)
 data "aws_ami" "ubuntu" {
   most_recent = true
@@ -43,19 +47,20 @@ resource "aws_internet_gateway" "poc_igw" {
   }
 }
 
-# 3. Sous-reseau public
+# 3. 2 sous-reseaux publics dans 2 AZ distinctes (requis pour ALB et ASG)
 resource "aws_subnet" "public_subnet" {
+  count                   = 2
   vpc_id                  = aws_vpc.poc_vpc.id
-  cidr_block              = var.public_subnet_cidr
-  availability_zone       = "${var.aws_region}a"
+  cidr_block              = var.public_subnet_cidrs[count.index]
+  availability_zone       = local.public_azs[count.index]
   map_public_ip_on_launch = true
 
   tags = {
-    Name = "university-poc-public-subnet"
+    Name = "university-public-subnet-${count.index + 1}"
   }
 }
 
-# 4. Table de routage publique
+# 4. Table de routage publique et associations
 resource "aws_route_table" "public_rt" {
   vpc_id = aws_vpc.poc_vpc.id
 
@@ -70,56 +75,7 @@ resource "aws_route_table" "public_rt" {
 }
 
 resource "aws_route_table_association" "public_assoc" {
-  subnet_id      = aws_subnet.public_subnet.id
+  count          = 2
+  subnet_id      = aws_subnet.public_subnet[count.index].id
   route_table_id = aws_route_table.public_rt.id
-}
-
-# 5. Security Group (HTTP port 80 et SSH port 22)
-resource "aws_security_group" "web_poc_sg" {
-  name        = "university-poc-web-sg"
-  description = "Autorise HTTP (80) et SSH (22) pour le POC"
-  vpc_id      = aws_vpc.poc_vpc.id
-
-  ingress {
-    description = "Acces HTTP application web"
-    from_port   = 80
-    to_port     = 80
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  ingress {
-    description = "Acces SSH administration"
-    from_port   = 22
-    to_port     = 22
-    protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  tags = {
-    Name = "university-poc-web-sg"
-  }
-}
-
-# 6. Instance EC2 Ubuntu 22.04 avec execution automatique du script
-resource "aws_instance" "web_poc" {
-  ami                    = data.aws_ami.ubuntu.id
-  instance_type          = var.instance_type
-  key_name               = var.key_name
-  subnet_id              = aws_subnet.public_subnet.id
-  vpc_security_group_ids = [aws_security_group.web_poc_sg.id]
-
-  user_data                   = file("${path.module}/UserdataScript-phase-2.sh")
-  user_data_replace_on_change = true
-
-  tags = {
-    Name = "university-poc-web-server"
-  }
 }
