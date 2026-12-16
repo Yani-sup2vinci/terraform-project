@@ -12,3 +12,29 @@ output "web_url" {
   description = "URL d'acces a l'application web"
   value       = "http://${aws_instance.web_poc.public_ip}"
 }
+
+
+output "app_public_ip" {
+  description = "IP publique du serveur app (phase 2)"
+  value       = aws_instance.app_server.public_ip
+}
+
+output "app_url" {
+  description = "URL de l'application (phase 2)"
+  value       = "http://${aws_instance.app_server.public_ip}"
+}
+
+output "rds_address" {
+  description = "Adresse de la base RDS"
+  value       = aws_db_instance.students.address
+}
+
+output "secret_name" {
+  description = "Nom du secret Secrets Manager"
+  value       = aws_secretsmanager_secret.db.name
+}
+
+output "phase1_private_ip" {
+  description = "IP privee de l'EC2 phase 1"
+  value       = aws_instance.web_poc.private_ip
+}
