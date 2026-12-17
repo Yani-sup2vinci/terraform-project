@@ -453,9 +453,13 @@ AWS Academy interdit de créer des rôles IAM : impossible d'utiliser OIDC, la m
    | `AWS_SECRET_ACCESS_KEY` | `aws_secret_access_key` |
    | `AWS_SESSION_TOKEN` | `aws_session_token` |
 
-3. ⚠️ À mettre à jour à **chaque Start Lab**, comme les variables HCP. Si on oublie, le job 2 s'arrête avec le message « Identifiants AWS expirés ou invalides ».
+3. ⚠️ À mettre à jour à **chaque Start Lab**, comme les variables HCP. Si on oublie, le job 2 s'arrête avec le message « Identifiants AWS invalides ou labo arrete (voc-cancel-cred) ».
 
-> **Le dépôt est public : les journaux du pipeline sont visibles par tous.** GitHub masque automatiquement les secrets, et le pipeline masque aussi le numéro de compte AWS. Il n'affiche jamais la sortie de `aws sts get-caller-identity`, qui contient l'adresse e-mail de l'étudiant.
+Chaque job qui utilise AWS commence par `.github/scripts/verifier-aws.sh`. Ce script :
+- **masque** dans les journaux l'identité AWS (elle contient l'e-mail de l'étudiant) et le numéro de compte : ils s'affichent `***` ;
+- **vérifie** les identifiants avec un vrai droit (`ecr describe-repositories`). `aws sts get-caller-identity` ne suffit pas : il répond même quand le labo est arrêté.
+
+> **Le dépôt est public : les journaux du pipeline sont visibles par tous.** GitHub masque automatiquement les secrets. Mais quand un appel est refusé, AWS affiche dans son message d'erreur l'identité complète (`assumed-role/voclabs/user…=prenom.nom@ecole.fr`) : c'est pour ça que le script la masque avant tout autre appel. Si un ancien journal contient une donnée personnelle, le supprimer : **Actions →** l'exécution **→ ⋯ → Delete all logs**.
 
 ### Lancer le pipeline et lire les résultats
 
@@ -599,7 +603,7 @@ Pistes d'économie : supprimer l'EC2 Docker une fois la phase 4 démontrée (−
 | `docker_url` ne répond pas juste après l'`apply` | Attendre 3 à 5 minutes, puis lire `/var/log/cloud-init-output.log` sur l'EC2 |
 | Journal : `File has unexpected size … Mirror sync in progress?` puis `docker: not found` | Le miroir Ubuntu était en cours de synchronisation et `apt-get update` a échoué. Le script de démarrage réessaie maintenant automatiquement ; sur une ancienne instance, la recréer avec `terraform apply` |
 | En local : `Secrets not found. Proceeding with default values..` | **Normal** en local : l'app utilise le MySQL de `docker-compose` |
-| Pipeline, job 2 : « Identifiants AWS expirés ou invalides » | Le labo a été redémarré : mettre à jour les 3 secrets GitHub, puis **Re-run jobs** |
+| Pipeline : « Identifiants AWS invalides ou labo arrete (voc-cancel-cred) », ou `explicit deny in an identity-based policy: …voc-cancel-cred` | La session du labo est terminée (fin du temps ou « End Lab ») : **Start Lab**, mettre à jour les identifiants aux 4 endroits (dont les 3 secrets GitHub), puis **Re-run failed jobs** |
 | `AccessDenied` sur `autoscaling:StartInstanceRefresh` (« explicit deny in a service control policy ») | AWS Academy interdit « instance refresh » : ne pas mettre de bloc `instance_refresh` dans `aws_autoscaling_group`. Le pipeline renouvelle les instances autrement (job 3) |
 | Pipeline, job 3 : délai dépassé à l'étape 2/3 | Les nouvelles instances ne deviennent pas `healthy`. Le site continue de tourner sur les anciennes instances. Regarder le tableau affiché par l'étape « si échec », puis lire `/var/log/cloud-init-output.log` sur une nouvelle instance (Session Manager, voir la phase 4). Après correction, relancer le workflow |
 | Pipeline, job 4 : seuil k6 non respecté (✗) | L'app est trop lente ou renvoie des erreurs sous charge : regarder les cibles du target group et le CPU des instances dans la console |

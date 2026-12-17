@@ -8,8 +8,9 @@
 #   AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN
 # (AWS Academy interdit de creer des roles IAM : pas d'OIDC possible)
 #
-# Depot PUBLIC : les journaux sont visibles par tous. Ne jamais afficher la sortie de
-# "aws sts get-caller-identity" (elle contient l'e-mail de l'etudiant).
+# Depot PUBLIC : les journaux sont visibles par tous. L'identite AWS (ARN) contient l'e-mail
+# de l'etudiant, et AWS l'affiche dans ses messages d'erreur : chaque job qui utilise AWS commence
+# par .github/scripts/verifier-aws.sh, qui la masque (***) puis verifie les identifiants.
 
 name: CI/CD
 
@@ -20,12 +21,14 @@ on:
       - "app/**"
       - "loadtest/**"
       - ".github/workflows/cicd.yml"
+      - ".github/scripts/**"
   pull_request:
     branches: [main]
     paths:
       - "app/**"
       - "loadtest/**"
       - ".github/workflows/cicd.yml"
+      - ".github/scripts/**"
   workflow_dispatch: # bouton "Run workflow" (demo, ou apres un Start Lab)
 
 permissions:
@@ -115,15 +118,14 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Verifier les identifiants AWS du labo
+      - name: Verifier les identifiants AWS (et masquer l'identite dans les journaux)
+        run: bash .github/scripts/verifier-aws.sh
+
+      - name: Adresse du registre ECR
         run: |
-          if ! ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text 2>/dev/null); then
-            echo "::error::Identifiants AWS expires ou invalides. Apres chaque Start Lab : mettre a jour les secrets AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY et AWS_SESSION_TOKEN, puis relancer le workflow."
-            exit 1
-          fi
-          echo "::add-mask::$ACCOUNT_ID"
-          echo "REGISTRY=$ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com" >> "$GITHUB_ENV"
-          echo "Identifiants AWS valides"
+          URI=$(aws ecr describe-repositories --repository-names "$ECR_REPOSITORY" \
+            --query 'repositories[0].repositoryUri' --output text)
+          echo "REGISTRY=${URI%%/*}" >> "$GITHUB_ENV"
 
       - name: Connexion a ECR
         run: aws ecr get-login-password | docker login --username AWS --password-stdin "$REGISTRY"
@@ -156,6 +158,11 @@ jobs:
     outputs:
       app_url: ${{ steps.alb.outputs.url }}
     steps:
+      - uses: actions/checkout@v5
+
+      - name: Verifier les identifiants AWS (et masquer l'identite dans les journaux)
+        run: bash .github/scripts/verifier-aws.sh
+
       - name: Etat initial de l'Auto Scaling Group
         run: |
           read -r BASE MAX <<< "$(aws autoscaling describe-auto-scaling-groups \
@@ -239,6 +246,9 @@ jobs:
       AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
     steps:
       - uses: actions/checkout@v5
+
+      - name: Verifier les identifiants AWS (et masquer l'identite dans les journaux)
+        run: bash .github/scripts/verifier-aws.sh
 
       - name: Test de charge k6 (~6 min, 50 utilisateurs virtuels)
         env:
