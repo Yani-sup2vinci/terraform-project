@@ -10,10 +10,10 @@ Toute l'infrastructure est décrite en **Terraform** et déployée dans un labo 
 
 | Phase | Objectif | Fichiers principaux |
 |---|---|---|
-| **1** | Application web de base : app Node.js + MySQL sur **une seule** EC2 | `main.tf`, `UserdataScript-phase-2.sh` |
-| **2** | **Découplage** : base de données sur **Amazon RDS**, identifiants dans **Secrets Manager**, app sur une nouvelle EC2 | `network.tf`, `security.tf`, `rds.tf`, `secrets.tf`, `app.tf`, `UserdataScript-phase-3.sh` |
-| 3 | Haute disponibilité : Load Balancer + Auto Scaling | branche `phase-3` |
-| **4** | **Packaging** : image Docker, stockée dans **Amazon ECR**, testée en local puis sur une EC2 | `app/` (dont `app/Dockerfile`), `ecr.tf`, `docker-server.tf`, `UserdataScript-docker.sh` |
+| **1** | Application web de base : app Node.js + MySQL sur **une seule** EC2 | `main.tf` (réseau). L'EC2 de la phase 1 et son script ont été **retirés en phase 3**. |
+| **2** | **Découplage** : base de données sur **Amazon RDS**, identifiants dans **Secrets Manager**, app sur une EC2 séparée | `network.tf`, `security.tf` (`db_sg`), `rds.tf`, `secrets.tf`, `UserdataScript-phase-3.sh`. L'EC2 app est **remplacée par l'Auto Scaling en phase 3**. |
+| **3** | **Haute disponibilité** : Application Load Balancer + Auto Scaling Group sur 2 AZ | `main.tf` (2 subnets publics), `alb.tf`, `app.tf` (launch template + ASG), `security.tf` (`alb_sg`, `app_sg`) |
+| **4** | **Packaging** : image Docker, stockée dans **Amazon ECR**, testée en local puis sur une EC2 | `app/` (dont `app/Dockerfile`), `ecr.tf`, `docker-server.tf`, `UserdataScript-docker.sh`, `security.tf` (`docker_sg`) |
 | 5 | Pipeline CI/CD | *à venir* |
 | 6 | Orchestrateur (ECS / EKS) | *à venir* |
 | 7 | Améliorations (monitoring, authentification…) | *à venir* |
@@ -22,33 +22,40 @@ Toute l'infrastructure est décrite en **Terraform** et déployée dans un labo 
 
 ---
 
-## Architecture (phases 2 et 4)
+## Architecture actuelle (phases 2, 3 et 4)
 
 ```
-                     Internet
-                        │
-               [Internet Gateway]
-                        │
-VPC 10.0.0.0/16 ────────┼──────────────────────────────────────────
-                        │
-  Subnet PUBLIC 10.0.1.0/24 (us-east-1a)
-     ├─ EC2 « university-poc-web-server »  (phase 1 : app + MySQL)
-     │       └─ source de la migration des données
-     ├─ EC2 « university-app-server »      (phase 2 : app installée par script)
-     └─ EC2 « university-docker-server »   (phase 4 : app en conteneur Docker)
-             │  0) télécharge l'image  ◄── Amazon ECR « university-students-app »
-             │  1) lit le secret « Mydbsecret » ──► AWS Secrets Manager
-             │  2) se connecte à MySQL (port 3306)
-             ▼
+                              Internet
+                                 │
+                   ┌─────────────┴──────────────┐
+                   │                            │ (accès direct, phase 4)
+        ALB « university-app-alb »              │
+        HTTP 80 — SG alb_sg                     │
+                   │ (port 80, depuis alb_sg uniquement)
+VPC 10.0.0.0/16 ───┼────────────────────────────┼──────────────────────────
+                   │                            │
+  Subnet PUBLIC 10.0.1.0/24 (us-east-1a)        │
+     ├─ instance ASG « university-app-asg »     │   (app_sg)
+     └─ EC2 « university-docker-server » ◄──────┘   (app_sg + docker_sg)
+             │  image ◄── Amazon ECR « university-students-app »
+  Subnet PUBLIC 10.0.4.0/24 (us-east-1b)
+     └─ instance ASG « university-app-asg »         (app_sg)
+
+  Toutes les instances lisent le secret « Mydbsecret » (Secrets Manager)
+  puis se connectent à MySQL sur le port 3306 (autorisé depuis app_sg uniquement)
+                   ▼
   Subnet PRIVÉ 10.0.2.0/24 (us-east-1a) ── RDS MySQL 8.0 « university-students-db »
   Subnet PRIVÉ 10.0.3.0/24 (us-east-1b) ── (exigé par le DB subnet group : 2 AZ)
 ```
 
-### Flux au démarrage du serveur d'application
-1. L'EC2 démarre et son script de démarrage installe l'application : directement en phase 2, sous forme de conteneur Docker en phase 4. Il n'y a **ni MySQL ni mot de passe** sur la machine.
-2. L'application demande le secret `Mydbsecret` à Secrets Manager. L'EC2 y a droit grâce au rôle IAM `LabInstanceProfile`.
+- **Phase 3** : l'**Auto Scaling Group** maintient 2 à 4 instances (2 au départ), réparties sur **2 AZ**, derrière l'**ALB**. Si une instance tombe ou échoue au health check, l'ASG la remplace. Si le CPU moyen dépasse 50 %, il en ajoute.
+- **Phase 4** : l'EC2 Docker n'est pas derrière l'ALB. On la teste directement sur `docker_url`, grâce au SG `docker_sg`.
+
+### Flux au démarrage d'un serveur d'application
+1. L'instance démarre et son script installe l'application : `UserdataScript-phase-3.sh` pour l'ASG, un conteneur Docker pour l'EC2 de la phase 4. Il n'y a **ni MySQL ni mot de passe** sur la machine.
+2. L'application demande le secret `Mydbsecret` à Secrets Manager. L'instance y a droit grâce au rôle IAM `LabInstanceProfile`.
 3. Le secret renvoie `{ "user", "password", "host", "db" }`.
-4. À chaque requête, l'application se connecte à RDS. Le pare-feu de RDS n'accepte que les serveurs d'application.
+4. À chaque requête, l'application se connecte à RDS. Le pare-feu de RDS n'accepte que les serveurs d'application (`app_sg`).
 
 ---
 
@@ -59,14 +66,14 @@ VPC 10.0.0.0/16 ────────┼────────────�
 | `terraform.tf` | Version de Terraform, providers (`aws`, `random`) et backend HCP Terraform |
 | `variables.tf` | Paramètres modifiables (région, CIDR, type d'instance, taille RDS, tag de l'image…) |
 | `outputs.tf` | Valeurs affichées après le déploiement (URL, adresse RDS, URL ECR…) |
-| `main.tf` | **Phase 1** : VPC, Internet Gateway, subnet public, SG web, EC2 app + MySQL |
-| `UserdataScript-phase-2.sh` | Script de démarrage de l'EC2 de la phase 1 |
+| `main.tf` | VPC, Internet Gateway, **2 subnets publics** (2 AZ), table de routage publique, et blocs `moved` (voir « Points d'attention ») |
 | `network.tf` | **Phase 2** : 2 subnets privés, table de routage privée (sans Internet), DB subnet group |
-| `security.tf` | **Phase 2** : SG du serveur d'application et SG de la base |
+| `security.tf` | SG de l'ALB (`alb_sg`), des serveurs d'application (`app_sg`), de la base (`db_sg`) et de l'EC2 Docker (`docker_sg`) |
 | `rds.tf` | **Phase 2** : mot de passe aléatoire + instance RDS MySQL |
 | `secrets.tf` | **Phase 2** : secret `Mydbsecret` (identifiants de la base) |
-| `app.tf` | **Phase 2** : EC2 du serveur d'application |
-| `UserdataScript-phase-3.sh` | Script de démarrage de l'EC2 de la phase 2 (sans MySQL) |
+| `alb.tf` | **Phase 3** : Application Load Balancer, target group (health check sur `/`), listener HTTP 80 |
+| `app.tf` | **Phase 3** : launch template, Auto Scaling Group (2 à 4 instances, 2 AZ), politique de scaling sur le CPU (50 %) |
+| `UserdataScript-phase-3.sh` | Script de démarrage des instances de l'ASG (app sans MySQL) |
 | `app/` | **Phase 4** : code source de l'application (fourni par AWS, **non modifié**) |
 | `app/Dockerfile` | **Phase 4** : recette de l'image Docker |
 | `app/.dockerignore` | **Phase 4** : fichiers exclus de l'image |
@@ -135,6 +142,10 @@ terraform apply       # environ 10 minutes au premier déploiement (RDS est long
 terraform output
 ```
 
+**Toujours lire le `terraform plan` avant l'`apply`.** Aucun remplacement (`-/+`) ne doit toucher RDS, le secret, les subnets ou les security groups : ce serait une perte de données ou un blocage.
+
+Après l'`apply`, l'application est accessible via l'**ALB** (`app_url`, environ 5 minutes après la création de l'ASG, le temps des health checks). L'EC2 Docker est accessible sur `docker_url`.
+
 Pour la phase 4, l'image doit être **poussée dans ECR** avant que l'EC2 Docker puisse la lancer (voir plus bas). Le script de démarrage réessaie automatiquement tant que l'image n'est pas disponible.
 
 Après un « End Lab » puis un « Start Lab », les IP publiques des EC2 changent. Pour les mettre à jour :
@@ -147,7 +158,9 @@ terraform apply -refresh-only
 
 ## Phase 2 : migration des données vers RDS (Script-3)
 
-L'application ne crée pas la table `students` : elle est créée dans RDS par la migration. Ce prérequis vaut aussi pour la phase 4.
+L'application ne crée pas la table `students` : elle est créée dans RDS par la migration. Ce prérequis vaut pour les phases 2, 3 et 4.
+
+> **Historique** : cette migration a été faite pendant la phase 2, depuis l'EC2 de la phase 1. Cette EC2 (et les outputs `web_url` et `phase1_private_ip`) **n'existe plus depuis la phase 3**. Les données migrées restent dans RDS. Sur un **labo neuf**, voir « Créer la table sur un labo neuf » ci-dessous.
 
 1. Sur le site de la phase 1 (`web_url`), ajoute quelques étudiants.
 2. Récupère le mot de passe RDS (c'est la valeur de `"password"`) :
@@ -164,6 +177,37 @@ L'application ne crée pas la table `students` : elle est créée dans RDS par l
 5. Pendant la migration, `security.tf` contenait une règle **temporaire** : MySQL ouvert depuis le SG de l'EC2 de la phase 1. Elle a été **supprimée** après la migration, et la base n'accepte plus que le SG des serveurs d'application. Pour refaire une migration, il faut la remettre temporairement.
 
 > **Cloud9** : le sujet propose AWS Cloud9 pour lancer ces commandes. Ce service n'est plus ouvert aux nouveaux comptes depuis 2024. À défaut, on utilise CloudShell, la CLI locale et EC2 Instance Connect.
+
+### Se connecter à la base RDS
+
+RDS est privée : on ne peut s'y connecter que depuis une instance qui porte `app_sg`. Depuis l'EC2 Docker (**Connect → EC2 Instance Connect**), on lance le client `mysql` dans un conteneur :
+
+```bash
+sudo docker run -it --rm mysql:8.0 mysql -h <rds_address> -u nodeapp -p STUDENTS
+```
+
+Le mot de passe se trouve dans le secret :
+
+```bash
+aws secretsmanager get-secret-value --secret-id Mydbsecret --query SecretString --output text
+```
+
+### Créer la table sur un labo neuf
+
+Sans EC2 de la phase 1, il n'y a pas de données à migrer. Il faut seulement créer la table vide, avec la même structure que `app/init.sql`. Dans la session `mysql` ci-dessus :
+
+```sql
+CREATE TABLE IF NOT EXISTS students (
+  id INT NOT NULL AUTO_INCREMENT,
+  name VARCHAR(255) NOT NULL,
+  address VARCHAR(255) NOT NULL,
+  city VARCHAR(255) NOT NULL,
+  state VARCHAR(255) NOT NULL,
+  email VARCHAR(255) NOT NULL,
+  phone VARCHAR(100) NOT NULL,
+  PRIMARY KEY (id)
+);
+```
 
 ---
 
@@ -251,7 +295,9 @@ aws ecr list-images --repository-name university-students-app --output table   #
 ### Étape 7 : lancer l'image sur une EC2 (`docker-server.tf` + `UserdataScript-docker.sh`)
 
 L'EC2 `university-docker-server` :
-- réutilise **`app_sg`**, que le SG de la base autorise déjà sur le port 3306 : le conteneur peut joindre RDS sans nouvelle règle ;
+- porte **deux security groups** :
+  - **`app_sg`**, que le SG de la base autorise déjà sur le port 3306 : le conteneur peut joindre RDS sans nouvelle règle (et SSH admin) ;
+  - **`docker_sg`**, qui ouvre le **port 80 à Internet**. Depuis la phase 3, `app_sg` n'accepte le port 80 **que depuis l'ALB**, et l'EC2 Docker n'est pas derrière l'ALB : sans `docker_sg`, `docker_url` serait bloquée ;
 - utilise **`LabInstanceProfile`** : `LabRole` contient `AmazonEC2ContainerRegistryReadOnly`, pour télécharger l'image, et peut lire le secret ;
 - a `metadata_options` en **IMDSv2 obligatoire** avec **`http_put_response_hop_limit = 2`**. Un conteneur est à un « saut » réseau de plus que l'EC2, et sans ce réglage il ne peut pas obtenir les identifiants du rôle IAM pour lire le secret ;
 - reçoit son script de démarrage par `templatefile()` : Terraform y injecte la région, le registre et l'URL de l'image (`image_tag`, `latest` par défaut).
@@ -330,8 +376,11 @@ terraform apply -var image_tag=v2   # le script de démarrage change, donc l'EC2
 | Le secret existe | `aws secretsmanager get-secret-value --secret-id Mydbsecret --query SecretString --output text` | JSON avec `user`, `password`, `host`, `db` |
 | RDS n'est pas public | `aws rds describe-db-instances --query 'DBInstances[].PubliclyAccessible'` | `false` |
 | RDS injoignable depuis Internet | `nc -zv -G 5 $(terraform output -raw rds_address) 3306` | **échec** (timeout) |
-| L'app lit bien le secret | sur l'EC2 app : `sudo grep -i "secrets not found" /var/log/cloud-init-output.log` | aucune ligne |
-| Phase 2 fonctionnelle | navigateur sur `app_url` | afficher, ajouter, modifier, supprimer un étudiant |
+| L'app lit bien le secret | sur une instance de l'ASG : `sudo grep -i "secrets not found" /var/log/cloud-init-output.log` | aucune ligne |
+| Phases 2 et 3 fonctionnelles | navigateur sur `app_url` (DNS de l'ALB) | afficher, ajouter, modifier, supprimer un étudiant |
+| Répartition de charge | console EC2 → **Target Groups** → `university-app-tg` → **Targets** | **2 cibles `healthy`**, dans 2 AZ |
+| Haute disponibilité | terminer une instance de l'ASG dans la console | le site reste accessible via l'ALB, et l'ASG relance une nouvelle instance |
+| Les instances ne sont pas exposées directement | `curl http://<IP publique d'une instance ASG>` | **échec** : le port 80 n'est ouvert que depuis l'ALB |
 | Image testée en local | `docker compose up --build` dans `app/`, puis http://localhost:8080 | CRUD OK |
 | Image dans ECR | `aws ecr list-images --repository-name university-students-app` | tags `latest` et `v1` |
 | Conteneur sur EC2 | sur l'EC2 Docker : `sudo docker ps` et `sudo docker logs students-app` | `Up`, `Server is running on port 3000` |
@@ -344,9 +393,12 @@ terraform apply -var image_tag=v2   # le script de démarrage change, donc l'EC2
 | Exigence | Réponse |
 |---|---|
 | Base inaccessible depuis Internet | RDS dans des **subnets privés** sans route vers l'Internet Gateway, avec `publicly_accessible = false` |
-| Accès uniquement par les bons ports | SG chaînés : la base accepte le **3306 seulement depuis le SG des serveurs d'application**, qui exposent le **80** |
+| Accès uniquement par les bons ports | SG chaînés : Internet → **ALB (80)** → **`app_sg` (80, depuis l'ALB seulement)** → **`db_sg` (3306, depuis `app_sg` seulement)** |
 | Pas d'identifiants en dur | Mot de passe généré par `random_password`, stocké dans **Secrets Manager**, lu via le rôle IAM `LabInstanceProfile` |
-| Découplage | L'app et la base sont indépendantes : on pourra ajouter N serveurs web (phase 3) sans toucher à la base |
+| Découplage | L'app et la base sont indépendantes : on ajoute ou retire des serveurs web sans toucher à la base |
+| Charge équilibrée | **ALB** qui répartit les requêtes entre les instances saines (health check sur `/`) |
+| Haute disponibilité | **ASG sur 2 AZ** (minimum 2 instances), health check **ELB** : une instance en panne est remplacée automatiquement |
+| Mise à l'échelle | Politique **target tracking** : le CPU moyen est maintenu autour de **50 %**, entre 2 et 4 instances |
 | Facilement déployable | Image Docker unique, versionnée par tags dans **ECR**, avec un scan de vulnérabilités à chaque push |
 | Sécurité du conteneur | Utilisateur **non-root**, image **alpine** légère, IMDSv2 obligatoire |
 | Coûts | `t2.micro`, `db.t3.micro` mono-AZ, **pas de NAT Gateway**, pas de sauvegardes automatiques (POC) |
@@ -357,6 +409,8 @@ terraform apply -var image_tag=v2   # le script de démarrage change, donc l'EC2
 - L'application lit le secret **une seule fois au démarrage**. C'est pourquoi les EC2 ont un `depends_on` sur la version du secret. Si on modifie le secret, il faut redémarrer l'EC2 ou le conteneur.
 - `recovery_window_in_days = 0` : sinon le nom `Mydbsecret` reste bloqué plusieurs jours après un `destroy`.
 - Si l'application ne peut pas lire le secret, elle se rabat **sans erreur visible** sur `localhost`, et les variables `APP_DB_*` sont écrasées par ce repli.
+- **Blocs `moved` (`main.tf`)** : en phase 3, `aws_subnet.public_subnet` est passé de 1 à 2 exemplaires (`count = 2`), donc son adresse dans le state est devenue `public_subnet[0]`. Sans `moved`, Terraform voudrait **détruire et recréer** le subnet existant, avec les EC2 qu'il contient. Ces blocs n'ont aucun effet sur une infrastructure créée de zéro.
+- **Ne pas modifier la `description` d'un security group déjà déployé** : sur AWS, ce champ force la **recréation** du SG. Pour `db_sg`, attaché à RDS, l'apply resterait bloqué (`DependencyViolation`). On peut par contre modifier librement les règles et leurs descriptions.
 
 ---
 
@@ -364,14 +418,15 @@ terraform apply -var image_tag=v2   # le script de démarrage change, donc l'EC2
 
 | Ressource | Coût mensuel estimé |
 |---|---|
-| 3 × EC2 `t2.micro` (phase 1, phase 2, Docker) | ~25 $ |
+| 3 × EC2 `t2.micro` (2 dans l'ASG + l'EC2 Docker) | ~25 $ |
+| Application Load Balancer | ~18 $ |
 | RDS `db.t3.micro` + 20 Go gp2 | ~15 $ |
-| 3 IPv4 publiques | ~11 $ |
+| 5 IPv4 publiques (3 EC2 + 2 pour l'ALB) | ~18 $ |
 | Secrets Manager (1 secret) | ~0,40 $ |
 | ECR (une image d'environ 100 Mo) | < 0,10 $ |
-| **Total** | **~52 $ / mois** |
+| **Total** | **~77 $ / mois** |
 
-Une fois la migration faite, l'EC2 de la phase 1 peut être supprimée (−8 $ et −1 IPv4).
+Pistes d'économie : supprimer l'EC2 Docker une fois la phase 4 démontrée (−12 $), et l'ASG peut descendre à 1 instance hors période de pointe (mais on perd alors la redondance sur 2 AZ).
 
 ---
 
@@ -380,7 +435,12 @@ Une fois la migration faite, l'EC2 de la phase 1 peut être supprimée (−8 $ e
 | Symptôme | Cause / solution |
 |---|---|
 | `voc-cancel-cred`, `ExpiredToken` | Le labo a été redémarré : mettre à jour `.env`, `~/.aws/credentials` **et** les variables HCP |
-| `Can't connect to local MySQL server` | Tu es sur l'EC2 app (pas de MySQL) : connecte-toi à `university-poc-web-server` |
+| `Can't connect to local MySQL server` | Les serveurs d'application n'ont pas de MySQL local (normal) : se connecter à RDS avec `-h <rds_address>` (voir « Se connecter à la base RDS ») |
+| Le plan veut détruire et recréer `aws_subnet.public_subnet`, ou erreur `InvalidSubnet.Conflict` | Les blocs `moved` manquent dans `main.tf` |
+| Le plan affiche `-/+` (« must be replaced ») sur un security group, ou l'apply reste bloqué sur `DependencyViolation` | La `description` du SG a été modifiée : remettre l'ancienne valeur |
+| `docker_url` ne répond pas, alors que le conteneur tourne | L'EC2 Docker doit porter `docker_sg` (port 80 public) : `app_sg` n'accepte le port 80 que depuis l'ALB |
+| `app_url` (ALB) renvoie `502` ou `503` juste après l'`apply` | Les instances de l'ASG démarrent encore : attendre environ 5 minutes que les cibles passent `healthy` |
+| `terraform init` ne trouve plus le state, ou le plan veut tout recréer | Le bloc `cloud` de `terraform.tf` a été mis en commentaire : le réactiver |
 | La page « Students » affiche « There was an error » | Dans l'ordre : migration pas faite (table absente), puis secret non lu (`Secrets not found` dans le log), puis règle de SG |
 | `InvalidParameterValue` sur un security group | Pas d'accents ni d'apostrophes dans les `description` |
 | `secret ... scheduled for deletion` | `aws secretsmanager delete-secret --secret-id Mydbsecret --force-delete-without-recovery` |
@@ -409,10 +469,11 @@ Chaque phase est développée sur sa propre branche, puis fusionnée dans `main`
 
 | Branche | Contenu |
 |---|---|
-| `main` | Phases fusionnées (1 et 2) |
+| `main` | Phases 1 à 4 fusionnées |
 | `phase-2` | Découplage RDS + Secrets Manager (fusionnée par la PR #1) |
-| `phase-3` | Haute disponibilité : ALB + Auto Scaling |
-| `phase-4` | Packaging Docker + ECR |
+| `phase-3` | Haute disponibilité : ALB + Auto Scaling (fusionnée par la PR #2) |
+| `phase-4` | Packaging Docker + ECR (fusionnée par la PR #3) |
+| `fix/integration-main` | Corrections après fusion : bloc `cloud`, blocs `moved`, descriptions des SG, `docker_sg` |
 
 Pour commencer une nouvelle phase à partir de la dernière version de `main` :
 
@@ -433,9 +494,11 @@ git push -u origin phase-N
 
 Ensuite, sur GitHub : **Compare & pull request** vers `main`.
 
-> **Attention aux conflits** : les branches `phase-3` et `phase-4` modifient toutes les deux `outputs.tf` et `variables.tf`, et renomment `network.tf` et `security.tf`. La deuxième branche fusionnée devra résoudre les conflits, en gardant les ajouts des deux branches.
+> **Avant de fusionner une PR** : lancer `terraform plan` sur l'infrastructure existante, et pas seulement sur un labo vide. Un changement qui passe sur un labo neuf peut détruire des ressources sur une infrastructure déjà déployée (renommage d'une ressource, `count` ajouté, `description` de SG modifiée…).
 >
-> **Un seul labo par workspace** : avant de lancer `terraform apply`, vérifier que les variables AWS du workspace HCP sont bien celles du labo qui contient l'infrastructure.
+> **Ne pas désactiver le bloc `cloud`** dans `terraform.tf` : c'est lui qui relie le code au state de l'infrastructure.
+>
+> **Un seul labo par workspace** : avant de lancer `terraform apply`, vérifier que les variables AWS du workspace HCP sont bien celles du labo qui contient l'infrastructure. Pour tester dans un autre labo, créer un autre workspace.
 
 ---
 
@@ -452,4 +515,5 @@ Ensuite, sur GitHub : **Compare & pull request** vers `main`.
 - HTTP uniquement (pas de HTTPS ni d'authentification), comme le permet le sujet.
 - Le tag `latest` est modifiable. En production, il faudrait des tags immuables (`image_tag_mutability = "IMMUTABLE"`) et versionnés, par exemple avec le SHA du commit en phase 5.
 - L'application utilise **AWS SDK for JavaScript v2**, dont le support est terminé. Passer à la v3 demanderait de modifier le code de l'app, ce que le sujet interdit.
-- Phase 3 : l'Application Load Balancer nécessite un **deuxième subnet public** dans une autre AZ.
+- Les instances de l'ASG sont dans des subnets **publics**, avec une IP publique, pour télécharger les paquets sans NAT Gateway (environ 32 $/mois de plus). Elles ne sont pas joignables directement en HTTP, puisque le port 80 n'est ouvert que depuis l'ALB. En production : subnets privés + NAT Gateway, ou endpoints VPC.
+- Les instances de l'ASG utilisent encore `UserdataScript-phase-3.sh`, dont la ligne `apt update` peut échouer si le miroir Ubuntu se synchronise. Le health check ELB fait alors remplacer l'instance par l'ASG. Une évolution logique : lancer l'image Docker de la phase 4 dans le launch template.
