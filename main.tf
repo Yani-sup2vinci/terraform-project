@@ -79,3 +79,16 @@ resource "aws_route_table_association" "public_assoc" {
   subnet_id      = aws_subnet.public_subnet[count.index].id
   route_table_id = aws_route_table.public_rt.id
 }
+
+# Passage de 1 a 2 subnets publics (phase 3) : le subnet existant devient l'element [0].
+# Sans ces blocs "moved", Terraform detruirait et recreerait le subnet existant
+# (et donc les EC2 qui sont dedans). Sans effet sur une infra creee de zero.
+moved {
+  from = aws_subnet.public_subnet
+  to   = aws_subnet.public_subnet[0]
+}
+
+moved {
+  from = aws_route_table_association.public_assoc
+  to   = aws_route_table_association.public_assoc[0]
+}
