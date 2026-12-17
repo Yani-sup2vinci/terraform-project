@@ -1,4 +1,4 @@
-# Test LOCAL uniquement (les mots de passe sont les valeurs par defaut de l'app)
+# Test LOCAL et test d'integration du pipeline CI (les mots de passe sont les valeurs par defaut de l'app)
 services:
   db:
     image: mysql:8.0
@@ -12,9 +12,18 @@ services:
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     ports:
       - "8080:3000"   # le port de l'app passe par le conteneur db (reseau partage)
+    # MySQL est "pret" quand il repond en TCP (pendant son initialisation, il n'ecoute pas en TCP).
+    # Necessaire car l'app plante si la base ne repond pas a la premiere requete.
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-prootpassword", "--silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
 
   app:
     build: .
     network_mode: "service:db"   # localhost de l'app = le conteneur MySQL
     depends_on:
-      - db
+      db:
+        condition: service_healthy   # attendre que MySQL soit pret

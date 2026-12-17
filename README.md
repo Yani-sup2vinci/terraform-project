@@ -11,20 +11,24 @@ Toute l'infrastructure est décrite en **Terraform** et déployée dans un labo 
 | Phase | Objectif | Fichiers principaux |
 |---|---|---|
 | **1** | Application web de base : app Node.js + MySQL sur **une seule** EC2 | `main.tf` (réseau). L'EC2 de la phase 1 et son script ont été **retirés en phase 3**. |
-| **2** | **Découplage** : base de données sur **Amazon RDS**, identifiants dans **Secrets Manager**, app sur une EC2 séparée | `network.tf`, `security.tf` (`db_sg`), `rds.tf`, `secrets.tf`, `UserdataScript-phase-3.sh`. L'EC2 app est **remplacée par l'Auto Scaling en phase 3**. |
+| **2** | **Découplage** : base de données sur **Amazon RDS**, identifiants dans **Secrets Manager**, app sur une EC2 séparée | `network.tf`, `security.tf` (`db_sg`), `rds.tf`, `secrets.tf`. L'EC2 app est **remplacée par l'Auto Scaling en phase 3**. |
 | **3** | **Haute disponibilité** : Application Load Balancer + Auto Scaling Group sur 2 AZ | `main.tf` (2 subnets publics), `alb.tf`, `app.tf` (launch template + ASG), `security.tf` (`alb_sg`, `app_sg`) |
 | **4** | **Packaging** : image Docker, stockée dans **Amazon ECR**, testée en local puis sur une EC2 | `app/` (dont `app/Dockerfile`), `ecr.tf`, `docker-server.tf`, `UserdataScript-docker.sh`, `security.tf` (`docker_sg`) |
-| 5 | Pipeline CI/CD | *à venir* |
+| **5** | **Pipeline CI/CD** (GitHub Actions) : build + test, push de l'image dans ECR, déploiement sans coupure sur l'ASG, test de charge | `.github/workflows/cicd.yml`, `loadtest/load-test.js`, `app.tf` (l'ASG lance l'image Docker), `ecr.tf` (politique de rétention) |
 | 6 | Orchestrateur (ECS / EKS) | *à venir* |
 | 7 | Améliorations (monitoring, authentification…) | *à venir* |
 
-> Les scripts AWS sont numérotés autrement que nos phases : `UserdataScript-phase-2.sh` correspond à **notre phase 1**, `UserdataScript-phase-3.sh` à **notre phase 2**.
+> Les scripts de démarrage fournis par AWS (`UserdataScript-phase-2.sh` pour notre phase 1, `UserdataScript-phase-3.sh` pour notre phase 2) ont été retirés. Depuis la phase 5, **toutes** les instances lancent l'image Docker avec `UserdataScript-docker.sh`.
 
 ---
 
-## Architecture actuelle (phases 2, 3 et 4)
+## Architecture actuelle (phases 2 à 5)
 
 ```
+  GitHub Actions (phase 5) ── push de l'image ──► Amazon ECR « university-students-app »
+          │                                              │ (image « latest » téléchargée
+          └── renouvellement de l'ASG + test de charge   │  au démarrage des instances)
+                                                         ▼
                               Internet
                                  │
                    ┌─────────────┴──────────────┐
@@ -50,9 +54,10 @@ VPC 10.0.0.0/16 ───┼─────────────────�
 
 - **Phase 3** : l'**Auto Scaling Group** maintient 2 à 4 instances (2 au départ), réparties sur **2 AZ**, derrière l'**ALB**. Si une instance tombe ou échoue au health check, l'ASG la remplace. Si le CPU moyen dépasse 50 %, il en ajoute.
 - **Phase 4** : l'EC2 Docker n'est pas derrière l'ALB. On la teste directement sur `docker_url`, grâce au SG `docker_sg`.
+- **Phase 5** : les instances de l'ASG lancent elles aussi l'image Docker d'ECR. À chaque modification de l'app, le pipeline GitHub Actions teste l'image, la pousse dans ECR, renouvelle les instances de l'ASG **sans coupure** (il en ajoute de nouvelles, puis retire les anciennes), puis lance un test de charge sur l'ALB.
 
 ### Flux au démarrage d'un serveur d'application
-1. L'instance démarre et son script installe l'application : `UserdataScript-phase-3.sh` pour l'ASG, un conteneur Docker pour l'EC2 de la phase 4. Il n'y a **ni MySQL ni mot de passe** sur la machine.
+1. L'instance démarre et son script (`UserdataScript-docker.sh`) installe Docker, télécharge l'image depuis ECR et lance le conteneur. C'est vrai pour les instances de l'ASG comme pour l'EC2 de la phase 4. Il n'y a **ni MySQL ni mot de passe** sur la machine.
 2. L'application demande le secret `Mydbsecret` à Secrets Manager. L'instance y a droit grâce au rôle IAM `LabInstanceProfile`.
 3. Le secret renvoie `{ "user", "password", "host", "db" }`.
 4. À chaque requête, l'application se connecte à RDS. Le pare-feu de RDS n'accepte que les serveurs d'application (`app_sg`).
@@ -72,15 +77,16 @@ VPC 10.0.0.0/16 ───┼─────────────────�
 | `rds.tf` | **Phase 2** : mot de passe aléatoire + instance RDS MySQL |
 | `secrets.tf` | **Phase 2** : secret `Mydbsecret` (identifiants de la base) |
 | `alb.tf` | **Phase 3** : Application Load Balancer, target group (health check sur `/`), listener HTTP 80 |
-| `app.tf` | **Phase 3** : launch template, Auto Scaling Group (2 à 4 instances, 2 AZ), politique de scaling sur le CPU (50 %) |
-| `UserdataScript-phase-3.sh` | Script de démarrage des instances de l'ASG (app sans MySQL) |
+| `app.tf` | **Phase 3** : launch template, Auto Scaling Group (2 à 4 instances, 2 AZ), politique de scaling sur le CPU (50 %). **Phase 5** : les instances lancent l'image Docker ; les plus anciennes sont supprimées en premier (`termination_policies`) |
 | `app/` | **Phase 4** : code source de l'application (fourni par AWS, **non modifié**) |
 | `app/Dockerfile` | **Phase 4** : recette de l'image Docker |
 | `app/.dockerignore` | **Phase 4** : fichiers exclus de l'image |
-| `app/docker-compose.yml`, `app/init.sql` | **Phase 4** : test local (app + MySQL) |
-| `ecr.tf` | **Phase 4** : dépôt d'images Amazon ECR |
+| `app/docker-compose.yml`, `app/init.sql` | **Phase 4** : test local (app + MySQL). **Phase 5** : test d'intégration du pipeline |
+| `ecr.tf` | **Phase 4** : dépôt d'images Amazon ECR. **Phase 5** : on ne garde que les 10 dernières images |
 | `docker-server.tf` | **Phase 4** : EC2 qui lance l'image depuis ECR |
-| `UserdataScript-docker.sh` | **Phase 4** : script de démarrage de l'EC2 Docker |
+| `UserdataScript-docker.sh` | Script de démarrage : installe Docker et lance l'image ECR (EC2 Docker **et** instances de l'ASG) |
+| `.github/workflows/cicd.yml` | **Phase 5** : pipeline CI/CD GitHub Actions (4 jobs) |
+| `loadtest/load-test.js` | **Phase 5** : scénario du test de charge (k6) |
 | `.terraformignore` | Fichiers **non envoyés** à HCP Terraform (`.env`, state, `node_modules`…) |
 
 ---
@@ -91,6 +97,7 @@ VPC 10.0.0.0/16 ───┼─────────────────�
 - **Docker Desktop** lancé, avec `docker buildx` et `docker compose` (phase 4)
 - Un labo AWS Academy **démarré** (rond vert)
 - Un compte HCP Terraform membre de l'organisation `devops-casa`
+- Un compte GitHub **Owner** de l'organisation GitHub `devops-casa` (phase 5 : pour gérer les secrets du pipeline)
 
 ---
 
@@ -132,6 +139,12 @@ Le state est stocké dans HCP Terraform (organisation `devops-casa`, projet « P
 
    ⚠️ Ces valeurs changent à **chaque** démarrage du labo : il faut les mettre à jour, sinon l'erreur `voc-cancel-cred` apparaît.
 
+> **Récapitulatif : à chaque « Start Lab », les identifiants sont à mettre à jour à 4 endroits**
+> 1. le fichier `.env` ;
+> 2. `~/.aws/credentials` (`cp .env ~/.aws/credentials`) ;
+> 3. les 3 variables du workspace HCP `iac-project` ;
+> 4. les 3 secrets GitHub du pipeline (phase 5) : **Settings → Secrets and variables → Actions**.
+
 ### 3. Lancer Terraform
 
 ```bash
@@ -146,7 +159,7 @@ terraform output
 
 Après l'`apply`, l'application est accessible via l'**ALB** (`app_url`, environ 5 minutes après la création de l'ASG, le temps des health checks). L'EC2 Docker est accessible sur `docker_url`.
 
-Pour la phase 4, l'image doit être **poussée dans ECR** avant que l'EC2 Docker puisse la lancer (voir plus bas). Le script de démarrage réessaie automatiquement tant que l'image n'est pas disponible.
+Depuis la phase 4, l'image doit être **poussée dans ECR** avant que les instances puissent la lancer (voir plus bas). Le script de démarrage réessaie automatiquement tant que l'image n'est pas disponible. Depuis la phase 5, c'est le pipeline qui pousse l'image.
 
 Après un « End Lab » puis un « Start Lab », les IP publiques des EC2 changent. Pour les mettre à jour :
 
@@ -353,6 +366,8 @@ C'est ainsi qu'on a trouvé le problème du miroir Ubuntu (voir le tableau de d�
 
 ### Déployer une nouvelle version de l'image
 
+> Depuis la phase 5, c'est le **pipeline CI/CD** qui pousse l'image et met à jour l'ASG (voir la section suivante). La méthode manuelle ci-dessous ne sert plus que pour l'EC2 Docker.
+
 ```bash
 docker buildx build --platform linux/amd64 -t "${REPO}:v2" -t "${REPO}:latest" --push app/
 terraform apply -var image_tag=v2   # le script de démarrage change, donc l'EC2 est recréée avec la v2
@@ -369,6 +384,117 @@ terraform apply -var image_tag=v2   # le script de démarrage change, donc l'EC2
 
 ---
 
+## Phase 5 : pipeline CI/CD (GitHub Actions)
+
+Objectif : **automatiser** le déploiement. À chaque modification de l'application poussée sur `main`, le pipeline construit et teste l'image, la pousse dans ECR, la déploie sur l'Auto Scaling Group sans coupure, puis lance un test de charge.
+
+### Le pipeline (`.github/workflows/cicd.yml`)
+
+```
+  push sur main (app/, loadtest/ ou le workflow)   ou   bouton « Run workflow »
+        │
+        ▼
+ 1. build-test ──► 2. push-image ──► 3. deploy ──────────────► 4. load-test
+    docker compose    docker build      2 → 4 instances           k6 : 50 utilisateurs
+    (app + MySQL)     push ECR :        (nouvelle image), puis    pendant ~6 min sur l'ALB
+    test : accueil,   <sha> + latest    4 → 2 (les anciennes      + activités de l'ASG
+    ajout, liste                        sont supprimées)
+```
+
+| Job | Étape du sujet | Ce qu'il fait | Identifiants AWS |
+|---|---|---|---|
+| **1. build-test** | Build de l'application | Construit l'image et la lance avec MySQL (`docker compose`). Teste l'accueil, ajoute un étudiant `ci-test-<n°>` et vérifie qu'il apparaît dans la liste | Non |
+| **2. push-image** | Packaging et push de l'image | Vérifie les identifiants, se connecte à ECR, construit l'image, la pousse avec 2 tags : le **SHA du commit** (7 caractères) et **`latest`** | Oui |
+| **3. deploy** | Déploiement de l'app | **Double** le nombre d'instances (2 → 4) : les nouvelles téléchargent l'image `latest`. Attend qu'elles soient `healthy` derrière l'ALB, puis **revient à 2** : l'ASG supprime les **plus anciennes**. Vérifie ensuite l'app via l'ALB (10 à 15 min au total) | Oui |
+| **4. load-test** | Test de charge | Lance **k6** (`loadtest/load-test.js`) contre l'ALB, puis affiche les activités de l'ASG (instances ajoutées ?) | Oui |
+
+- Sur une **pull request**, seul le job 1 tourne : on vérifie le code avant la fusion, sans rien déployer.
+- Deux exécutions ne tournent jamais en même temps sur la même branche (`concurrency`) : jamais deux déploiements simultanés.
+
+> **Pourquoi pas « instance refresh » ?** C'est la fonction d'AWS faite pour renouveler les instances d'un ASG. Mais AWS Academy l'interdit : `StartInstanceRefresh` est bloqué par une règle de l'organisation (`explicit deny in a service control policy`). On obtient le même résultat, sans coupure, en jouant sur le nombre d'instances voulu (`set-desired-capacity`) et sur l'ordre de suppression (`termination_policies`).
+
+### Changements Terraform pour la phase 5 (`app.tf`, `alb.tf`, `ecr.tf`)
+
+Avant la phase 5, les instances de l'ASG téléchargeaient `code.zip` au démarrage : pousser une nouvelle image ne les mettait pas à jour. Désormais :
+- le **launch template** utilise `UserdataScript-docker.sh` (le même script que l'EC2 Docker), avec IMDSv2 et `http_put_response_hop_limit = 2` pour que le conteneur puisse lire le secret ;
+- l'ASG référence la **version précise** du launch template (`latest_version`, et non plus `"$Latest"`) : le plan montre quand les nouvelles instances changent de version ;
+- **`termination_policies = ["OldestLaunchTemplate", "OldestInstance"]`** : quand l'ASG doit supprimer des instances, il commence par celles d'une ancienne version du launch template, puis par les plus anciennes. C'est ce qui permet au pipeline de retirer les anciennes instances ;
+- `health_check_grace_period` passe à **480 s** : installer Docker et télécharger l'image prend 3 à 5 minutes ;
+- `deregistration_delay = 30` sur le target group (`alb.tf`) : l'ALB attend 30 s, au lieu de 300 s, avant de retirer une instance. Les requêtes de l'app sont courtes, et les déploiements vont plus vite ;
+- une **politique de rétention ECR** ne garde que les **10 dernières images** (chaque exécution du pipeline en ajoute une).
+
+Ces changements Terraform **ne remplacent pas** les instances déjà en service : seules les **nouvelles** instances utilisent l'image Docker. C'est la première exécution du pipeline qui renouvelle les instances existantes. Pour vérifier la version du launch template de chaque instance :
+
+```bash
+aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names university-app-asg \
+  --query 'AutoScalingGroups[0].Instances[].[InstanceId,LaunchTemplate.Version,HealthStatus]' --output table
+```
+
+### Configurer les secrets GitHub
+
+AWS Academy interdit de créer des rôles IAM : impossible d'utiliser OIDC, la méthode recommandée pour connecter GitHub à AWS. Le pipeline utilise donc les identifiants du labo, stockés dans des **secrets GitHub**.
+
+1. Le dépôt est dans l'organisation GitHub **`devops-casa`**. Il faut en être **Owner** pour voir l'onglet **Settings**.
+2. **Settings → Secrets and variables → Actions → New repository secret**, 3 fois :
+
+   | Secret | Valeur (depuis `.env`) |
+   |---|---|
+   | `AWS_ACCESS_KEY_ID` | `aws_access_key_id` |
+   | `AWS_SECRET_ACCESS_KEY` | `aws_secret_access_key` |
+   | `AWS_SESSION_TOKEN` | `aws_session_token` |
+
+3. ⚠️ À mettre à jour à **chaque Start Lab**, comme les variables HCP. Si on oublie, le job 2 s'arrête avec le message « Identifiants AWS expirés ou invalides ».
+
+> **Le dépôt est public : les journaux du pipeline sont visibles par tous.** GitHub masque automatiquement les secrets, et le pipeline masque aussi le numéro de compte AWS. Il n'affiche jamais la sortie de `aws sts get-caller-identity`, qui contient l'adresse e-mail de l'étudiant.
+
+### Lancer le pipeline et lire les résultats
+
+- **Automatiquement** : à chaque push sur `main` qui modifie `app/`, `loadtest/` ou le workflow.
+- **À la main** : onglet **Actions → CI/CD → Run workflow** (branche `main`). Pratique pour la démonstration ou après un Start Lab.
+
+Où regarder dans l'onglet **Actions** :
+- le **résumé** de l'exécution : tag de l'image poussée et URL de l'application ;
+- le job **4. load-test** : le résumé k6 (`checks`, `http_req_failed`, `http_req_duration` p95, avec ✓ si le seuil est respecté), puis le tableau des **activités de l'ASG**.
+
+Pendant le déploiement, `app_url` reste accessible : on peut rafraîchir la page dans le navigateur pour le montrer.
+
+### Le test de charge (`loadtest/load-test.js`)
+
+- Montée à **50 utilisateurs virtuels** en 1 min, palier de 4 min, descente en 1 min.
+- Chaque utilisateur demande `/` et `/supplier-add` en boucle (0,1 s de pause).
+- **Seuils** : moins de **1 % d'erreurs** et **95 % des réponses en moins de 2 s**. Sinon, le job échoue.
+- La charge peut faire passer le CPU moyen au-dessus de **50 %** : la politique de la phase 3 ajoute alors des instances (visible dans les activités de l'ASG). Ce n'est pas garanti : l'alarme demande 3 minutes consécutives au-dessus du seuil.
+
+> **Pourquoi on ne teste pas `/students/` sous charge ?** L'application ouvre une connexion MySQL **à chaque requête** et ne la ferme jamais (`app/app/models/supplier.model.js`). Sous charge, RDS atteindrait sa limite de connexions (`Too many connections`), et l'app planterait. Le sujet interdit de modifier le code de l'app : on teste donc la couche web (ALB + instances). Le job 3 vérifie quand même une fois que `/students/` lit bien RDS.
+
+Lancer le test à la main (avec Docker) :
+
+```bash
+docker run --rm -e BASE_URL="$(terraform output -raw app_url)" \
+  -v "$PWD/loadtest:/scripts:ro" grafana/k6 run /scripts/load-test.js
+```
+
+### Revenir à la version précédente (rollback)
+
+```bash
+git revert <commit fautif>
+git push origin main      # le pipeline reconstruit et redéploie la version précédente
+```
+
+Chaque image garde aussi son tag `<sha>` dans ECR, ce qui permet de retrouver exactement ce qui a été déployé.
+
+### Résultat de la phase 5
+
+| Exigence du sujet | Réalisation | Validé par |
+|---|---|---|
+| Configurer un outil CI/CD | **GitHub Actions** (`.github/workflows/cicd.yml`) | Onglet **Actions** |
+| Build de l'application | Job 1 : build de l'image + test d'intégration avec MySQL | Job vert, étudiant `ci-test-…` trouvé dans la liste |
+| Packaging et push de l'image | Job 2 : push dans ECR, tags `<sha>` et `latest` | `aws ecr list-images --repository-name university-students-app` |
+| Déploiement de l'app | Job 3 : renouvellement des instances de l'ASG (2 → 4 → 2), sans coupure | Job vert, app OK via l'ALB, instances sur la dernière version du launch template |
+| Test de charge | Job 4 : k6, 50 utilisateurs pendant ~6 min | Seuils ✓ dans le résumé k6 |
+
+---
+
 ## Vérifications (démonstration)
 
 | Test | Commande / action | Résultat attendu |
@@ -376,7 +502,7 @@ terraform apply -var image_tag=v2   # le script de démarrage change, donc l'EC2
 | Le secret existe | `aws secretsmanager get-secret-value --secret-id Mydbsecret --query SecretString --output text` | JSON avec `user`, `password`, `host`, `db` |
 | RDS n'est pas public | `aws rds describe-db-instances --query 'DBInstances[].PubliclyAccessible'` | `false` |
 | RDS injoignable depuis Internet | `nc -zv -G 5 $(terraform output -raw rds_address) 3306` | **échec** (timeout) |
-| L'app lit bien le secret | sur une instance de l'ASG : `sudo grep -i "secrets not found" /var/log/cloud-init-output.log` | aucune ligne |
+| L'app lit bien le secret | sur une instance de l'ASG ou l'EC2 Docker : `sudo docker logs students-app 2>&1 \| grep -i "secrets not found"` | aucune ligne |
 | Phases 2 et 3 fonctionnelles | navigateur sur `app_url` (DNS de l'ALB) | afficher, ajouter, modifier, supprimer un étudiant |
 | Répartition de charge | console EC2 → **Target Groups** → `university-app-tg` → **Targets** | **2 cibles `healthy`**, dans 2 AZ |
 | Haute disponibilité | terminer une instance de l'ASG dans la console | le site reste accessible via l'ALB, et l'ASG relance une nouvelle instance |
@@ -385,6 +511,11 @@ terraform apply -var image_tag=v2   # le script de démarrage change, donc l'EC2
 | Image dans ECR | `aws ecr list-images --repository-name university-students-app` | tags `latest` et `v1` |
 | Conteneur sur EC2 | sur l'EC2 Docker : `sudo docker ps` et `sudo docker logs students-app` | `Up`, `Server is running on port 3000` |
 | Phase 4 fonctionnelle | navigateur sur `docker_url` | mêmes données que `app_url` (RDS), CRUD OK |
+| L'ASG lance l'image Docker | `aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names university-app-asg --query 'AutoScalingGroups[0].Instances[].LaunchTemplate.Version'` après le premier pipeline | toutes les instances sur la **dernière** version |
+| Pipeline CI/CD | onglet **Actions → CI/CD** | 4 jobs verts |
+| Image poussée par le pipeline | `aws ecr list-images --repository-name university-students-app` | un tag égal au SHA court du commit |
+| Déploiement sans coupure | rafraîchir `app_url` pendant le job **3. deploy** | la page répond toujours |
+| Test de charge | résumé k6 du job **4. load-test** | seuils ✓ (`http_req_failed` < 1 %, p95 < 2 s) |
 
 ---
 
@@ -401,6 +532,10 @@ terraform apply -var image_tag=v2   # le script de démarrage change, donc l'EC2
 | Mise à l'échelle | Politique **target tracking** : le CPU moyen est maintenu autour de **50 %**, entre 2 et 4 instances |
 | Facilement déployable | Image Docker unique, versionnée par tags dans **ECR**, avec un scan de vulnérabilités à chaque push |
 | Sécurité du conteneur | Utilisateur **non-root**, image **alpine** légère, IMDSv2 obligatoire |
+| Déploiement automatisé | **GitHub Actions** : le code est déjà sur GitHub, c'est gratuit pour un dépôt public, et ça ne demande aucune ressource AWS en plus |
+| Déploiement sans coupure | On **double** les instances, on attend qu'elles soient saines, puis on revient au nombre initial en supprimant les plus anciennes : il y a toujours au moins 2 instances derrière l'ALB. (« Instance refresh » est interdit par AWS Academy.) |
+| Traçabilité des versions | Chaque image porte le **SHA du commit** ; `latest` désigne la dernière image déployée |
+| Connexion GitHub → AWS | Secrets GitHub avec les identifiants du labo. OIDC serait préférable, mais AWS Academy interdit de créer des rôles IAM |
 | Coûts | `t2.micro`, `db.t3.micro` mono-AZ, **pas de NAT Gateway**, pas de sauvegardes automatiques (POC) |
 
 ### Points d'attention dans le code
@@ -423,7 +558,8 @@ terraform apply -var image_tag=v2   # le script de démarrage change, donc l'EC2
 | RDS `db.t3.micro` + 20 Go gp2 | ~15 $ |
 | 5 IPv4 publiques (3 EC2 + 2 pour l'ALB) | ~18 $ |
 | Secrets Manager (1 secret) | ~0,40 $ |
-| ECR (une image d'environ 100 Mo) | < 0,10 $ |
+| ECR (10 images au maximum, environ 100 Mo chacune) | ~0,10 $ |
+| GitHub Actions | 0 $ (gratuit pour un dépôt public) |
 | **Total** | **~77 $ / mois** |
 
 Pistes d'économie : supprimer l'EC2 Docker une fois la phase 4 démontrée (−12 $), et l'ASG peut descendre à 1 instance hors période de pointe (mais on perd alors la redondance sur 2 AZ).
@@ -452,6 +588,12 @@ Pistes d'économie : supprimer l'EC2 Docker une fois la phase 4 démontrée (−
 | `docker_url` ne répond pas juste après l'`apply` | Attendre 3 à 5 minutes, puis lire `/var/log/cloud-init-output.log` sur l'EC2 |
 | Journal : `File has unexpected size … Mirror sync in progress?` puis `docker: not found` | Le miroir Ubuntu était en cours de synchronisation et `apt-get update` a échoué. Le script de démarrage réessaie maintenant automatiquement ; sur une ancienne instance, la recréer avec `terraform apply` |
 | En local : `Secrets not found. Proceeding with default values..` | **Normal** en local : l'app utilise le MySQL de `docker-compose` |
+| Pipeline, job 2 : « Identifiants AWS expirés ou invalides » | Le labo a été redémarré : mettre à jour les 3 secrets GitHub, puis **Re-run jobs** |
+| `AccessDenied` sur `autoscaling:StartInstanceRefresh` (« explicit deny in a service control policy ») | AWS Academy interdit « instance refresh » : ne pas mettre de bloc `instance_refresh` dans `aws_autoscaling_group`. Le pipeline renouvelle les instances autrement (job 3) |
+| Pipeline, job 3 : délai dépassé à l'étape 2/3 | Les nouvelles instances ne deviennent pas `healthy`. Le site continue de tourner sur les anciennes instances. Regarder le tableau affiché par l'étape « si échec », puis lire `/var/log/cloud-init-output.log` sur une nouvelle instance (Session Manager, voir la phase 4). Après correction, relancer le workflow |
+| Pipeline, job 4 : seuil k6 non respecté (✗) | L'app est trop lente ou renvoie des erreurs sous charge : regarder les cibles du target group et le CPU des instances dans la console |
+| Le pipeline ne se lance pas après un push | Le push ne modifiait ni `app/`, ni `loadtest/`, ni le workflow (filtre `paths`) : utiliser **Run workflow** |
+| Erreurs `Too many connections` sur RDS | L'app ne ferme pas ses connexions MySQL : ne pas faire de test de charge sur `/students/` |
 
 ---
 
@@ -465,15 +607,22 @@ terraform destroy     # supprime aussi le dépôt ECR et ses images (force_delet
 
 ## Travail en équipe (git)
 
-Chaque phase est développée sur sa propre branche, puis fusionnée dans `main` par une pull request.
+Le dépôt est dans l'organisation GitHub **`devops-casa`** : https://github.com/devops-casa/terraform-project. Chaque phase est développée sur sa propre branche, puis fusionnée dans `main` par une pull request.
+
+Si ton dépôt local pointe encore vers l'ancienne adresse (`Yani-sup2vinci/terraform-project`) :
+
+```bash
+git remote set-url origin https://github.com/devops-casa/terraform-project.git
+```
 
 | Branche | Contenu |
 |---|---|
-| `main` | Phases 1 à 4 fusionnées |
+| `main` | Phases fusionnées |
 | `phase-2` | Découplage RDS + Secrets Manager (fusionnée par la PR #1) |
 | `phase-3` | Haute disponibilité : ALB + Auto Scaling (fusionnée par la PR #2) |
 | `phase-4` | Packaging Docker + ECR (fusionnée par la PR #3) |
-| `fix/integration-main` | Corrections après fusion : bloc `cloud`, blocs `moved`, descriptions des SG, `docker_sg` |
+| `fix/integration-main` | Corrections après fusion : bloc `cloud`, blocs `moved`, descriptions des SG, `docker_sg` (fusionnée par la PR #4) |
+| `phase-5` | Pipeline CI/CD GitHub Actions + l'ASG lance l'image Docker |
 
 Pour commencer une nouvelle phase à partir de la dernière version de `main` :
 
@@ -513,7 +662,9 @@ Ensuite, sur GitHub : **Compare & pull request** vers `main`.
 - RDS mono-AZ sans sauvegarde : en production, il faudrait `multi_az = true`, `backup_retention_period ≥ 7` et `deletion_protection = true`.
 - SSH ouvert à `0.0.0.0/0` : à restreindre via la variable `admin_cidr`, ou à remplacer par SSM Session Manager.
 - HTTP uniquement (pas de HTTPS ni d'authentification), comme le permet le sujet.
-- Le tag `latest` est modifiable. En production, il faudrait des tags immuables (`image_tag_mutability = "IMMUTABLE"`) et versionnés, par exemple avec le SHA du commit en phase 5.
+- Les instances démarrent sur le tag `latest`, qui est modifiable. Le pipeline pousse aussi un tag par commit (SHA). En production, on déploierait ce tag précis, avec des tags immuables (`image_tag_mutability = "IMMUTABLE"`), par exemple en passant `image_tag` à Terraform depuis le pipeline.
+- Les identifiants du pipeline expirent à chaque session AWS Academy : en production, on utiliserait **OIDC** (rôle IAM assumé par GitHub, sans identifiants stockés).
+- Le test de charge ne couvre pas les pages qui utilisent la base, à cause de la fuite de connexions MySQL de l'app (voir la phase 5).
+- Le pipeline ne met pas à jour l'EC2 Docker de la phase 4 : c'est une machine de test, qu'on peut supprimer pour économiser environ 12 $/mois.
 - L'application utilise **AWS SDK for JavaScript v2**, dont le support est terminé. Passer à la v3 demanderait de modifier le code de l'app, ce que le sujet interdit.
 - Les instances de l'ASG sont dans des subnets **publics**, avec une IP publique, pour télécharger les paquets sans NAT Gateway (environ 32 $/mois de plus). Elles ne sont pas joignables directement en HTTP, puisque le port 80 n'est ouvert que depuis l'ALB. En production : subnets privés + NAT Gateway, ou endpoints VPC.
-- Les instances de l'ASG utilisent encore `UserdataScript-phase-3.sh`, dont la ligne `apt update` peut échouer si le miroir Ubuntu se synchronise. Le health check ELB fait alors remplacer l'instance par l'ASG. Une évolution logique : lancer l'image Docker de la phase 4 dans le launch template.
