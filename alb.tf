@@ -16,6 +16,10 @@ resource "aws_lb_target_group" "app_tg" {
   protocol = "HTTP"
   vpc_id   = aws_vpc.poc_vpc.id
 
+  # Phase 5 : temps laisse aux requetes en cours avant de retirer une instance (300 s par defaut).
+  # L'app ne repond qu'a des requetes courtes : 30 s suffisent et accelerent les deploiements.
+  deregistration_delay = 30
+
   health_check {
     path                = "/"
     protocol            = "HTTP"
