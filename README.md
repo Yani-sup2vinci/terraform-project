@@ -15,14 +15,14 @@ Toute l'infrastructure est décrite en **Terraform** et déployée dans un labo 
 | **3** | **Haute disponibilité** : Application Load Balancer + Auto Scaling Group sur 2 AZ | `main.tf` (2 subnets publics), `alb.tf`, `app.tf` (launch template + ASG), `security.tf` (`alb_sg`, `app_sg`) |
 | **4** | **Packaging** : image Docker, stockée dans **Amazon ECR**, testée en local puis sur une EC2 | `app/` (dont `app/Dockerfile`), `ecr.tf`, `docker-server.tf`, `UserdataScript-docker.sh`, `security.tf` (`docker_sg`) |
 | **5** | **Pipeline CI/CD** (GitHub Actions) : build + test, push de l'image dans ECR, déploiement sans coupure sur l'ASG, test de charge | `.github/workflows/cicd.yml`, `loadtest/load-test.js`, `app.tf` (l'ASG lance l'image Docker), `ecr.tf` (politique de rétention) |
-| 6 | Orchestrateur (ECS / EKS) | *à venir* |
+| **6** | **Orchestrateur** : l'application tourne sur **Amazon ECS (EC2)** | `ecs.tf` (cluster, ASG d'instances ECS, définition de tâche, service). Remplace `app.tf`. Le pipeline (`cicd.yml`) déploie avec ECS. |
 | 7 | Améliorations (monitoring, authentification…) | *à venir* |
 
 > Les scripts de démarrage fournis par AWS (`UserdataScript-phase-2.sh` pour notre phase 1, `UserdataScript-phase-3.sh` pour notre phase 2) ont été retirés. Depuis la phase 5, **toutes** les instances lancent l'image Docker avec `UserdataScript-docker.sh`.
 
 ---
 
-## Architecture actuelle (phases 2 à 5)
+## Architecture (phases 2 à 5, remplacée par ECS en phase 6 : voir « Phase 6 »)
 
 ```
   GitHub Actions (phase 5) ── push de l'image ──► Amazon ECR « university-students-app »
@@ -77,7 +77,7 @@ VPC 10.0.0.0/16 ───┼─────────────────�
 | `rds.tf` | **Phase 2** : mot de passe aléatoire + instance RDS MySQL |
 | `secrets.tf` | **Phase 2** : secret `Mydbsecret` (identifiants de la base) |
 | `alb.tf` | **Phase 3** : Application Load Balancer, target group (health check sur `/`), listener HTTP 80 |
-| `app.tf` | **Phase 3** : launch template, Auto Scaling Group (2 à 4 instances, 2 AZ), politique de scaling sur le CPU (50 %). **Phase 5** : les instances lancent l'image Docker ; les plus anciennes sont supprimées en premier (`termination_policies`) |
+| `ecs.tf` | **Phase 6** : cluster ECS, launch template + Auto Scaling Group des instances ECS (2 à 4, 2 AZ, scaling CPU 50 %), définition de tâche, service ECS, journaux CloudWatch. Remplace `app.tf` (ASG Ubuntu des phases 3 à 5). |
 | `app/` | **Phase 4** : code source de l'application (fourni par AWS, **non modifié**) |
 | `app/Dockerfile` | **Phase 4** : recette de l'image Docker. Au démarrage, le conteneur lance `init-db.js` puis l'app |
 | `app/init-db.js` | Crée la table `students` si elle n'existe pas (base RDS neuve), avant de démarrer l'app. Ajouté par nous : le code de l'app n'est pas modifié |
@@ -506,6 +506,45 @@ Chaque image garde aussi son tag `<sha>` dans ECR, ce qui permet de retrouver ex
 | Packaging et push de l'image | Job 2 : push dans ECR, tags `<sha>` et `latest` | `aws ecr list-images --repository-name university-students-app` |
 | Déploiement de l'app | Job 3 : renouvellement des instances de l'ASG (2 → 4 → 2), sans coupure | Job vert, app OK via l'ALB, instances sur la dernière version du launch template |
 | Test de charge | Job 4 : k6, 50 utilisateurs pendant ~6 min | Seuils ✓ dans le résumé k6 |
+
+---
+
+## Phase 6 : orchestrateur Amazon ECS (type EC2)
+
+Objectif : ne plus lancer Docker avec un script de démarrage, mais laisser un **orchestrateur** décider quoi lancer, où, et le relancer en cas de panne.
+
+```
+ALB ──► target group (port 80) ──► instances du cluster ECS « university-cluster » (ASG, 2 AZ)
+                                      └─ tâche « students-app » (conteneur, port hôte 80 → 3000)
+                                              │ image ◄── ECR        │ secret ◄── Secrets Manager
+                                              └─ journaux ──► CloudWatch Logs « /ecs/university-students-app »
+```
+
+| Élément (`ecs.tf`) | Rôle |
+|---|---|
+| `aws_ecs_cluster` | Le cluster ECS |
+| AMI Amazon Linux 2023 « ECS-optimized » | Docker et l'agent ECS sont déjà installés. Le `user_data` se limite à `ECS_CLUSTER=…` : l'instance rejoint le cluster |
+| `aws_autoscaling_group.ecs_asg` | 2 à 4 instances sur 2 AZ, scaling sur le CPU moyen (50 %). **Non relié à l'ALB** : c'est ECS qui enregistre ses tâches dans le target group |
+| `aws_ecs_task_definition` | Image ECR, `memoryReservation` 256 Mo, port 3000 publié sur le port 80 de l'hôte, journaux `awslogs` |
+| `aws_ecs_service` (`DAEMON`) | **Une tâche par instance**, enregistrée dans le target group de l'ALB. Quand l'ASG ajoute une instance, ECS y place une tâche ; si une tâche s'arrête, ECS la relance |
+
+**Pourquoi `DAEMON` ?** Le port 80 de l'hôte ne peut servir qu'un conteneur : une seule tâche par instance. Le mode `DAEMON` le garantit, et laisse l'ASG gérer le nombre d'instances (donc la mise à l'échelle), sans service Application Auto Scaling.
+
+**Rôles IAM** : AWS Academy interdit d'en créer. `LabRole` sert de rôle d'exécution (tirer l'image, écrire les logs) et de rôle de tâche (lire `Mydbsecret`). `LabInstanceProfile` sert aux instances.
+
+**Déploiement** (job `deploy` de `cicd.yml`) : `aws ecs update-service --force-new-deployment`, puis `aws ecs wait services-stable`. ECS remplace les tâches **une moitié des instances à la fois** (`deployment_minimum_healthy_percent = 50`) ; chaque nouvelle tâche retélécharge l'image `latest` (`ECS_IMAGE_PULL_BEHAVIOR=always`). La table `students` est créée par `init-db.js` au démarrage du conteneur.
+
+**Migration depuis la phase 5** : `terraform apply` supprime l'ancien ASG Ubuntu (`app_asg`) et crée le cluster. Le site peut être **indisponible quelques minutes** pendant le basculement, le temps que les nouvelles instances rejoignent le cluster, téléchargent l'image et passent `healthy`. **L'image doit déjà être dans ECR.**
+
+```bash
+terraform apply
+aws ecs describe-services --cluster university-cluster --services university-students-service \
+  --query 'services[0].[runningCount,desiredCount]' --output text    # 2 2
+aws ecs list-container-instances --cluster university-cluster        # 2 instances
+aws logs tail /ecs/university-students-app --since 10m               # « Server is running on port 3000 »
+```
+
+Puis ouvrir `app_url` et `app_url/students/`.
 
 ---
 

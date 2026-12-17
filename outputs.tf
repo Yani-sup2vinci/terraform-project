@@ -9,7 +9,7 @@ output "alb_dns_name" {
 }
 
 output "app_url" {
-  description = "URL publique de l'application web (Phase 3)"
+  description = "URL publique de l application web (ALB, Phase 3)"
   value       = "http://${aws_lb.app_alb.dns_name}"
 }
 
@@ -36,4 +36,14 @@ output "docker_public_ip" {
 output "docker_url" {
   description = "URL de l'application conteneurisee (Phase 4)"
   value       = "http://${aws_instance.docker_server.public_ip}"
+}
+
+output "ecs_cluster_name" {
+  description = "Nom du cluster ECS (Phase 6)"
+  value       = aws_ecs_cluster.main.name
+}
+
+output "ecs_service_name" {
+  description = "Nom du service ECS (Phase 6)"
+  value       = aws_ecs_service.app.name
 }
