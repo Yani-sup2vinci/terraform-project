@@ -79,9 +79,11 @@ VPC 10.0.0.0/16 ───┼─────────────────�
 | `alb.tf` | **Phase 3** : Application Load Balancer, target group (health check sur `/`), listener HTTP 80 |
 | `app.tf` | **Phase 3** : launch template, Auto Scaling Group (2 à 4 instances, 2 AZ), politique de scaling sur le CPU (50 %). **Phase 5** : les instances lancent l'image Docker ; les plus anciennes sont supprimées en premier (`termination_policies`) |
 | `app/` | **Phase 4** : code source de l'application (fourni par AWS, **non modifié**) |
-| `app/Dockerfile` | **Phase 4** : recette de l'image Docker |
+| `app/Dockerfile` | **Phase 4** : recette de l'image Docker. Au démarrage, le conteneur lance `init-db.js` puis l'app |
+| `app/init-db.js` | Crée la table `students` si elle n'existe pas (base RDS neuve), avant de démarrer l'app. Ajouté par nous : le code de l'app n'est pas modifié |
 | `app/.dockerignore` | **Phase 4** : fichiers exclus de l'image |
-| `app/docker-compose.yml`, `app/init.sql` | **Phase 4** : test local (app + MySQL). **Phase 5** : test d'intégration du pipeline |
+| `app/docker-compose.yml` | **Phase 4** : test local (app + MySQL vide). **Phase 5** : test d'intégration du pipeline |
+| `app/init.sql` | Structure de la table `students`, lue par `init-db.js` |
 | `ecr.tf` | **Phase 4** : dépôt d'images Amazon ECR. **Phase 5** : on ne garde que les 10 dernières images |
 | `docker-server.tf` | **Phase 4** : EC2 qui lance l'image depuis ECR |
 | `UserdataScript-docker.sh` | Script de démarrage : installe Docker et lance l'image ECR (EC2 Docker **et** instances de l'ASG) |
@@ -171,9 +173,9 @@ terraform apply -refresh-only
 
 ## Phase 2 : migration des données vers RDS (Script-3)
 
-L'application ne crée pas la table `students` : elle est créée dans RDS par la migration. Ce prérequis vaut pour les phases 2, 3 et 4.
+L'application ne crée pas la table `students`. En phase 2, elle a été créée dans RDS par cette migration. **Depuis, l'image Docker la crée automatiquement** si elle n'existe pas (voir « Créer la table sur un labo neuf » ci-dessous).
 
-> **Historique** : cette migration a été faite pendant la phase 2, depuis l'EC2 de la phase 1. Cette EC2 (et les outputs `web_url` et `phase1_private_ip`) **n'existe plus depuis la phase 3**. Les données migrées restent dans RDS. Sur un **labo neuf**, voir « Créer la table sur un labo neuf » ci-dessous.
+> **Historique** : cette migration a été faite pendant la phase 2, depuis l'EC2 de la phase 1. Cette EC2 (et les outputs `web_url` et `phase1_private_ip`) **n'existe plus depuis la phase 3**. Les données migrées restent dans RDS tant qu'on ne fait pas `terraform destroy`.
 
 1. Sur le site de la phase 1 (`web_url`), ajoute quelques étudiants.
 2. Récupère le mot de passe RDS (c'est la valeur de `"password"`) :
@@ -207,7 +209,15 @@ aws secretsmanager get-secret-value --secret-id Mydbsecret --query SecretString 
 
 ### Créer la table sur un labo neuf
 
-Sans EC2 de la phase 1, il n'y a pas de données à migrer. Il faut seulement créer la table vide, avec la même structure que `app/init.sql`. Dans la session `mysql` ci-dessus :
+**C'est automatique.** Sur un labo neuf, ou après un `terraform destroy` puis `apply`, la base RDS est vide. Au démarrage, chaque conteneur de l'app lance d'abord `app/init-db.js` (voir le `CMD` du Dockerfile). Ce script :
+1. lit les paramètres de connexion dans le secret `Mydbsecret`, comme l'app ;
+2. exécute `app/init.sql` : `CREATE TABLE IF NOT EXISTS students …`. Si la table existe déjà, rien ne change et **les données ne sont jamais effacées** ;
+3. réessaie toutes les 5 s pendant 2 min 30 si la base ne répond pas encore ;
+4. démarre l'app seulement ensuite.
+
+Pour le vérifier sur une instance : `sudo docker logs students-app 2>&1 | grep init-db` doit afficher `[init-db] table students prete`.
+
+Méthode manuelle (secours), dans la session `mysql` ci-dessus :
 
 ```sql
 CREATE TABLE IF NOT EXISTS students (
@@ -257,15 +267,15 @@ rm -rf /tmp/code /tmp/code.zip
 | `COPY --chown=node:node . .` | Copie le code. `--chown` est **obligatoire** : les fichiers du zip AWS sont en `rw-------`, l'utilisateur `node` ne pourrait pas les lire (`EACCES`). |
 | `ENV APP_PORT=3000` / `EXPOSE 3000` | L'app écoute sur 3000 dans le conteneur, un port non privilégié |
 | `USER node` | Le conteneur ne tourne **pas en root** |
-| `CMD ["node", "index.js"]` | Commande de démarrage |
+| `CMD ["sh", "-c", "node init-db.js && exec node index.js"]` | Commande de démarrage : crée la table si besoin, **puis** lance l'app (ajout de la phase 5, voir « Créer la table sur un labo neuf ») |
 
-`app/.dockerignore` exclut `node_modules`, le Dockerfile, `docker-compose.yml` et `init.sql` de l'image.
+`app/.dockerignore` exclut `node_modules`, le Dockerfile et `docker-compose.yml` de l'image.
 
-### Étape 4 : tester l'image en local (`app/docker-compose.yml` + `app/init.sql`)
+### Étape 4 : tester l'image en local (`app/docker-compose.yml`)
 
 **Le problème** : en local, l'app ne peut pas lire le secret AWS. Elle se rabat alors sur MySQL à **`localhost`** (`nodeapp` / `student12` / `STUDENTS`), avec des valeurs codées dans `app/app/config/config.js`.
 
-**La solution** : `docker compose` lance un conteneur **MySQL 8.0** et le conteneur de l'app, avec `network_mode: "service:db"`. Les deux partagent le même réseau, donc `localhost` désigne MySQL pour l'app. `init.sql` crée la table `students` au premier démarrage. Le code de l'app n'est pas modifié.
+**La solution** : `docker compose` lance un conteneur **MySQL 8.0** et le conteneur de l'app, avec `network_mode: "service:db"`. Les deux partagent le même réseau, donc `localhost` désigne MySQL pour l'app. MySQL démarre **vide** : c'est `init-db.js`, dans le conteneur de l'app, qui crée la table `students`, exactement comme sur RDS. Le code de l'app n'est pas modifié.
 
 ```bash
 cd app
@@ -577,7 +587,8 @@ Pistes d'économie : supprimer l'EC2 Docker une fois la phase 4 démontrée (−
 | `docker_url` ne répond pas, alors que le conteneur tourne | L'EC2 Docker doit porter `docker_sg` (port 80 public) : `app_sg` n'accepte le port 80 que depuis l'ALB |
 | `app_url` (ALB) renvoie `502` ou `503` juste après l'`apply` | Les instances de l'ASG démarrent encore : attendre environ 5 minutes que les cibles passent `healthy` |
 | `terraform init` ne trouve plus le state, ou le plan veut tout recréer | Le bloc `cloud` de `terraform.tf` a été mis en commentaire : le réactiver |
-| La page « Students » affiche « There was an error » | Dans l'ordre : migration pas faite (table absente), puis secret non lu (`Secrets not found` dans le log), puis règle de SG |
+| La page « Students » affiche « There was an error » | Dans l'ordre : table absente (`sudo docker logs students-app 2>&1 \| grep init-db` doit afficher `table students prete`), puis secret non lu (`Secrets not found` dans le log), puis règle de SG |
+| Journal : `[init-db] base pas encore prete (essai …)` en boucle | Le conteneur n'arrive pas à joindre RDS : vérifier que l'instance porte `app_sg` et que RDS est `available`. Après 30 essais, le conteneur s'arrête et Docker le relance (`--restart always`) |
 | `InvalidParameterValue` sur un security group | Pas d'accents ni d'apostrophes dans les `description` |
 | `secret ... scheduled for deletion` | `aws secretsmanager delete-secret --secret-id Mydbsecret --force-delete-without-recovery` |
 | Aucune instance visible dans la console | Vérifier la région en haut à droite : **N. Virginia (us-east-1)** |

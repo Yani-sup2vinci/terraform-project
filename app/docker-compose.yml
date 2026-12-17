@@ -8,8 +8,8 @@ services:
       MYSQL_DATABASE: STUDENTS
       MYSQL_USER: nodeapp
       MYSQL_PASSWORD: student12
-    volumes:
-      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    # Pas de script d'initialisation ici : la base demarre VIDE, et c'est le conteneur
+    # de l'app (init-db.js) qui cree la table, exactement comme sur RDS.
     ports:
       - "8080:3000"   # le port de l'app passe par le conteneur db (reseau partage)
     # MySQL est "pret" quand il repond en TCP (pendant son initialisation, il n'ecoute pas en TCP).
