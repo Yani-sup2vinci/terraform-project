@@ -1,7 +1,7 @@
-# Phase 5 : pipeline CI/CD de l'application
+# Phase 5 (adapte a la phase 6 : ECS) : pipeline CI/CD de l'application
 #   1. build-test   : construit l'image et teste l'app avec MySQL (docker compose)   -> aussi sur les PR
 #   2. push-image   : pousse l'image dans ECR (tags <sha du commit> et latest)       -> main / manuel
-#   3. deploy       : renouvelle les instances de l'Auto Scaling, sans coupure        -> main / manuel
+#   3. deploy       : nouveau deploiement du service ECS, sans coupure                -> main / manuel
 #   4. load-test    : test de charge k6 contre l'ALB                                  -> main / manuel
 #
 # Secrets GitHub requis (Settings > Secrets and variables > Actions), a mettre a jour a CHAQUE Start Lab :
@@ -42,7 +42,9 @@ concurrency:
 env:
   AWS_DEFAULT_REGION: us-east-1
   ECR_REPOSITORY: university-students-app
-  ASG_NAME: university-app-asg
+  ASG_NAME: university-ecs-asg
+  ECS_CLUSTER: university-cluster
+  ECS_SERVICE: university-students-service
   ALB_NAME: university-app-alb
 
 jobs:
@@ -140,13 +142,14 @@ jobs:
           echo "Image poussee : $ECR_REPOSITORY:$TAG (et latest)"
           echo "### Image poussee dans ECR : \`$ECR_REPOSITORY:$TAG\` (et \`latest\`)" >> "$GITHUB_STEP_SUMMARY"
 
-  # Deploiement sans coupure, en 3 etapes (AWS Academy interdit "instance refresh") :
-  #   1. doubler le nombre d'instances : les nouvelles telechargent l'image "latest" au demarrage
-  #   2. attendre qu'elles soient saines derriere l'ALB
-  #   3. revenir au nombre initial : l'ASG supprime les PLUS ANCIENNES (termination_policies dans app.tf)
-  # Pendant tout le deploiement, au moins le nombre initial d'instances sert le site.
+  # Deploiement sans coupure avec ECS (phase 6) :
+  #   1. "force-new-deployment" : ECS remplace les taches, la moitie des instances a la fois
+  #      (deployment_minimum_healthy_percent = 50 dans ecs.tf). Chaque nouvelle tache
+  #      telecharge la derniere image "latest" (ECS_IMAGE_PULL_BEHAVIOR=always).
+  #   2. attendre que le service soit stable (toutes les taches saines derriere l'ALB)
+  # Pendant tout le deploiement, au moins la moitie des instances sert le site.
   deploy:
-    name: 3. Deploiement (renouvellement des instances de l'ASG)
+    name: 3. Deploiement (nouveau deploiement du service ECS)
     needs: push-image
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -154,7 +157,6 @@ jobs:
       AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
       AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
-      TG_NAME: university-app-tg
     outputs:
       app_url: ${{ steps.alb.outputs.url }}
     steps:
@@ -163,56 +165,25 @@ jobs:
       - name: Verifier les identifiants AWS (et masquer l'identite dans les journaux)
         run: bash .github/scripts/verifier-aws.sh
 
-      - name: Etat initial de l'Auto Scaling Group
+      - name: "Etape 1/2 : lancer un nouveau deploiement du service ECS (image latest)"
         run: |
-          read -r BASE MAX <<< "$(aws autoscaling describe-auto-scaling-groups \
-            --auto-scaling-group-names "$ASG_NAME" \
-            --query 'AutoScalingGroups[0].[MinSize,MaxSize]' --output text)"
-          NEW=$(( BASE * 2 ))
-          if [ "$NEW" -gt "$MAX" ]; then NEW=$MAX; fi
-          if [ "$NEW" -le "$BASE" ]; then
-            echo "::error::max_size ($MAX) doit etre plus grand que min_size ($BASE) pour deployer sans coupure"
-            exit 1
-          fi
-          TG_ARN=$(aws elbv2 describe-target-groups --names "$TG_NAME" \
-            --query 'TargetGroups[0].TargetGroupArn' --output text)
-          { echo "BASE=$BASE"; echo "NEW=$NEW"; echo "TG_ARN=$TG_ARN"; } >> "$GITHUB_ENV"
-          echo "Deploiement : $BASE -> $NEW -> $BASE instances"
+          aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" \
+            --force-new-deployment --query 'service.deployments[].[status,desiredCount,runningCount]' --output table
 
-      - name: "Etape 1/3 : doubler le nombre d'instances (nouvelle image)"
-        run: aws autoscaling set-desired-capacity --auto-scaling-group-name "$ASG_NAME" --desired-capacity "$NEW"
-
-      - name: "Etape 2/3 : attendre que les nouvelles instances soient saines (5 a 10 min)"
+      - name: "Etape 2/2 : attendre que le service soit stable (5 a 10 min)"
         run: |
-          while true; do
-            HEALTHY=$(aws elbv2 describe-target-health --target-group-arn "$TG_ARN" \
-              --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" --output text)
-            echo "$(date +%H:%M:%S)  instances saines derriere l'ALB : $HEALTHY / $NEW"
-            if [ "$HEALTHY" -ge "$NEW" ]; then break; fi
-            sleep 30
-          done
-
-      - name: "Etape 3/3 : revenir au nombre initial (l'ASG supprime les anciennes instances)"
-        run: |
-          aws autoscaling set-desired-capacity --auto-scaling-group-name "$ASG_NAME" --desired-capacity "$BASE"
-          while true; do
-            N=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG_NAME" \
-              --query 'length(AutoScalingGroups[0].Instances)' --output text)
-            echo "$(date +%H:%M:%S)  instances dans l'ASG : $N (objectif : $BASE)"
-            if [ "$N" -le "$BASE" ]; then break; fi
-            sleep 15
-          done
+          aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+          aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+            --query 'services[0].[serviceName,runningCount,desiredCount]' --output text
           echo "Deploiement termine"
 
-      - name: Etat de l'ASG et des cibles (si echec)
-        # Les anciennes instances continuent de servir le site : il n'y a pas de coupure.
-        # Corriger le probleme puis relancer le workflow.
+      - name: Etat du service ECS (si echec)
+        # ECS ne retire une ancienne tache qu'apres que la nouvelle soit saine : le site continue
+        # de repondre. Corriger le probleme (voir les evenements) puis relancer le workflow.
         if: failure()
         run: |
-          aws autoscaling describe-scaling-activities --auto-scaling-group-name "$ASG_NAME" \
-            --max-items 5 --query 'Activities[].[StartTime,StatusCode,Description]' --output table
-          aws elbv2 describe-target-health --target-group-arn "$TG_ARN" \
-            --query 'TargetHealthDescriptions[].[Target.Id,TargetHealth.State,TargetHealth.Reason]' --output table
+          aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+            --query 'services[0].events[:8].[createdAt,message]' --output table
 
       - name: Adresse de l'application (ALB)
         id: alb
@@ -265,3 +236,6 @@ jobs:
           echo "Nombre d'instances souhaite / en service :"
           aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG_NAME" \
             --query 'AutoScalingGroups[0].[DesiredCapacity,length(Instances)]' --output text
+          echo "Taches ECS en cours / souhaitees :"
+          aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+            --query 'services[0].[runningCount,desiredCount]' --output text
