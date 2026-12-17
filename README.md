@@ -16,7 +16,7 @@ Toute l'infrastructure est décrite en **Terraform** et déployée dans un labo 
 | **4** | **Packaging** : image Docker, stockée dans **Amazon ECR**, testée en local puis sur une EC2 | `app/` (dont `app/Dockerfile`), `ecr.tf`, `docker-server.tf`, `UserdataScript-docker.sh`, `security.tf` (`docker_sg`) |
 | **5** | **Pipeline CI/CD** (GitHub Actions) : build + test, push de l'image dans ECR, déploiement sans coupure sur l'ASG, test de charge | `.github/workflows/cicd.yml`, `loadtest/load-test.js`, `app.tf` (l'ASG lance l'image Docker), `ecr.tf` (politique de rétention) |
 | **6** | **Orchestrateur** : l'application tourne sur **Amazon ECS (EC2)** | `ecs.tf` (cluster, ASG d'instances ECS, définition de tâche, service). Remplace `app.tf`. Le pipeline (`cicd.yml`) déploie avec ECS. |
-| 7 | Améliorations (monitoring, authentification…) | *à venir* |
+| **7** | **Surveillance** : alarmes CloudWatch, métrique tirée des logs, tableau de bord, alertes SNS | `monitoring.tf` |
 
 > Les scripts de démarrage fournis par AWS (`UserdataScript-phase-2.sh` pour notre phase 1, `UserdataScript-phase-3.sh` pour notre phase 2) ont été retirés. Depuis la phase 5, **toutes** les instances lancent l'image Docker avec `UserdataScript-docker.sh`.
 
@@ -545,6 +545,38 @@ aws logs tail /ecs/university-students-app --since 10m               # « Server
 ```
 
 Puis ouvrir `app_url` et `app_url/students/`.
+
+---
+
+## Phase 7 : surveillance avec CloudWatch
+
+Objectif : savoir **quand** l'application ou la base a un problème, et **où** chercher, sans se connecter aux machines. Tout est dans `monitoring.tf`.
+
+| Élément | Rôle |
+|---|---|
+| Logs du conteneur | Envoyés dans CloudWatch Logs `/ecs/university-students-app` (phase 6, conservés 7 jours) |
+| Filtre de métrique `AppErrors` | Compte les lignes de log contenant `Error`, `error:` ou `echec` |
+| 8 alarmes | Erreurs 5xx de l'app, cibles non saines, latence > 1 s, CPU des instances > 80 %, CPU RDS > 80 %, connexions RDS > 45, stockage RDS < 2 Go, erreurs dans les logs |
+| Topic SNS `university-alerts` | Reçoit les changements d'état des alarmes. Un abonnement e-mail est créé si la variable `alert_email` est renseignée |
+| Tableau de bord `university-dashboard` | Requêtes, erreurs 5xx, temps de réponse (moyenne et p95), cibles saines, CPU, RDS, erreurs des logs, état des alarmes, 50 derniers logs |
+
+**Pourquoi surveiller les connexions RDS ?** L'application ouvre une connexion MySQL à chaque requête sans jamais la fermer (code fourni, non modifiable). Sur une `db.t3.micro`, la limite est d'environ 60 : l'alarme prévient avant que la base refuse les connexions.
+
+```bash
+terraform apply -var alert_email=prenom.nom@exemple.fr   # e-mail facultatif : cliquer sur le lien de confirmation reçu
+terraform output dashboard_url                            # ouvrir le tableau de bord
+aws cloudwatch describe-alarms --alarm-name-prefix university- --query "MetricAlarms[].[AlarmName,StateValue]" --output table
+```
+
+**Tester une alarme** (sans attendre une vraie panne) :
+
+```bash
+aws cloudwatch set-alarm-state --alarm-name university-alb-5xx --state-value ALARM --state-reason "test"
+```
+
+Elle repasse seule à `OK` à la prochaine évaluation. Pour la voir réagir à la charge, lancer le job `load-test` du pipeline et regarder le tableau de bord.
+
+**Limites** : alarmes évaluées toutes les 5 minutes (métriques EC2 de base), logs conservés 7 jours, pas de métriques par conteneur (Container Insights, payant).
 
 ---
 

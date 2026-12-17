@@ -47,3 +47,14 @@ output "ecs_service_name" {
   description = "Nom du service ECS (Phase 6)"
   value       = aws_ecs_service.app.name
 }
+
+
+output "dashboard_url" {
+  description = "Tableau de bord CloudWatch (Phase 7)"
+  value       = "https://${var.aws_region}.console.aws.amazon.com/cloudwatch/home?region=${var.aws_region}#dashboards:name=${aws_cloudwatch_dashboard.main.dashboard_name}"
+}
+
+output "sns_topic_arn" {
+  description = "Topic SNS des alertes (Phase 7)"
+  value       = aws_sns_topic.alerts.arn
+}
