@@ -1,0 +1,181 @@
+# Phase 7 : pipeline CI/CD du code Terraform (l'infrastructure)
+#   1. qualite : format, validation, rapport de securite Checkov    -> PR et main (aucun secret)
+#   2. plan    : simulation dans HCP Terraform (ne modifie rien)    -> PR
+#   3. apply   : application AUTOMATIQUE sur main                   -> main / manuel
+#                garde-fou : si le plan SUPPRIME des ressources, l'apply s'arrete
+#                (relancer avec "Run workflow" et la case "autoriser_suppressions" cochee)
+#
+# Terraform ne s'execute pas dans GitHub : plan et apply tournent dans HCP Terraform
+# (organisation devops-casa, workspace iac-project), avec les identifiants AWS du workspace.
+# GitHub n'a besoin que d'un jeton HCP : secret TF_API_TOKEN (Settings > Secrets and variables > Actions).
+#
+# Depot PUBLIC : les commandes qui parlent a AWS passent par .github/scripts/terraform-masque.sh,
+# qui masque l'e-mail et le numero de compte AWS dans les journaux.
+
+name: Terraform
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "**.tf"
+      - ".terraform.lock.hcl"
+      - ".terraformignore"
+      - "UserdataScript-*.sh" # lu par templatefile()
+      - ".github/workflows/terraform.yml"
+      - ".github/scripts/terraform-*.sh"
+  push:
+    branches: [main]
+    paths:
+      - "**.tf"
+      - ".terraform.lock.hcl"
+      - ".terraformignore"
+      - "UserdataScript-*.sh"
+      - ".github/workflows/terraform.yml"
+      - ".github/scripts/terraform-*.sh"
+  workflow_dispatch: # bouton "Run workflow"
+    inputs:
+      autoriser_suppressions:
+        description: "Autoriser un plan qui SUPPRIME des ressources (cocher seulement apres avoir lu le plan)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Une seule execution a la fois par branche, et on n'interrompt jamais un apply en cours
+concurrency:
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TF_VERSION: 1.17.3
+  TF_IN_AUTOMATION: "1"
+  TF_INPUT: "0"
+
+jobs:
+  qualite:
+    name: 1. Qualite (format, validation, securite)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Format du code (terraform fmt)
+        run: |
+          if ! terraform fmt -check -recursive -diff; then
+            echo "::error::Code mal formate : lancer 'terraform fmt -recursive' sur son Mac, puis committer"
+            exit 1
+          fi
+
+      - name: Validation (terraform validate)
+        # -backend=false : pas besoin de HCP ni d'aucun secret pour verifier la syntaxe et les references
+        run: |
+          terraform init -backend=false -no-color
+          terraform validate -no-color
+
+      - name: Rapport de securite (Checkov, n'echoue pas)
+        # --soft-fail : rapport seulement. Les points releves sont expliques dans le README (phase 7).
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -v "$RUNNER_TEMP:/out" bridgecrew/checkov:3.4.15 \
+            --directory /src --framework terraform --skip-path .terraform \
+            --soft-fail --compact --quiet \
+            -o cli -o json --output-file-path console,/out/checkov.json
+          python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          d = json.load(open(os.path.join(os.environ["RUNNER_TEMP"], "checkov.json")))
+          s = (d[0] if isinstance(d, list) else d)["summary"]
+          print(f"### Checkov : {s['passed']} controles reussis, {s['failed']} a revoir (rapport seulement)")
+          EOF
+
+  plan:
+    name: 2. Plan (simulation dans HCP Terraform)
+    needs: qualite
+    # Une PR venant d'un fork n'a pas acces aux secrets : on ne lance le plan que pour les branches du depot
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TF_TOKEN_app_terraform_io: ${{ secrets.TF_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Verifier le jeton HCP Terraform
+        run: |
+          if [ -z "$TF_TOKEN_app_terraform_io" ]; then
+            echo "::error::Secret TF_API_TOKEN manquant : creer un jeton dans HCP Terraform (Account settings > Tokens) et l'ajouter dans Settings > Secrets and variables > Actions"
+            exit 1
+          fi
+
+      - name: Connexion au workspace HCP (terraform init)
+        run: terraform init -no-color
+
+      - name: Plan (simulation, ne modifie rien)
+        run: bash .github/scripts/terraform-masque.sh plan -no-color
+
+  apply:
+    name: 3. Apply (automatique sur main)
+    needs: qualite
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      TF_TOKEN_app_terraform_io: ${{ secrets.TF_API_TOKEN }}
+      # Vide sur un push : seule la case de "Run workflow" peut autoriser des suppressions
+      AUTORISER_SUPPRESSIONS: ${{ inputs.autoriser_suppressions }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Verifier le jeton HCP Terraform
+        run: |
+          if [ -z "$TF_TOKEN_app_terraform_io" ]; then
+            echo "::error::Secret TF_API_TOKEN manquant : creer un jeton dans HCP Terraform (Account settings > Tokens) et l'ajouter dans Settings > Secrets and variables > Actions"
+            exit 1
+          fi
+
+      - name: Connexion au workspace HCP (terraform init)
+        run: terraform init -no-color
+
+      - name: Plan (ce qui va etre applique)
+        run: bash .github/scripts/terraform-masque.sh plan -no-color
+
+      - name: Garde-fou (suppressions ?)
+        id: garde
+        run: |
+          LOG="$RUNNER_TEMP/terraform.log"
+          if grep -q '^No changes\.' "$LOG"; then
+            echo "Aucun changement : rien a appliquer"
+            echo "a_appliquer=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # "Plan: 0 to add, 1 to change, 2 to destroy." (un remplacement compte aussi comme une suppression)
+          SUPPRESSIONS=$(grep -oE '[0-9]+ to destroy' "$LOG" | head -1 | cut -d' ' -f1)
+          SUPPRESSIONS=${SUPPRESSIONS:-0}
+          echo "Ressources supprimees ou remplacees par le plan : $SUPPRESSIONS"
+
+          if [ "$SUPPRESSIONS" -gt 0 ] && [ "$AUTORISER_SUPPRESSIONS" != "true" ]; then
+            echo "::error::Le plan supprime $SUPPRESSIONS ressource(s) : apply automatique bloque. Lire le plan (etape precedente), puis relancer : Actions > Terraform > Run workflow (branche main) avec la case 'autoriser_suppressions' cochee."
+            echo "### Apply bloque : le plan supprime $SUPPRESSIONS ressource(s)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "a_appliquer=true" >> "$GITHUB_OUTPUT"
+
+      - name: Apply
+        if: steps.garde.outputs.a_appliquer == 'true'
+        run: bash .github/scripts/terraform-masque.sh apply -auto-approve -no-color

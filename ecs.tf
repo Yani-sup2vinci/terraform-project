@@ -34,7 +34,7 @@ resource "aws_ecs_cluster" "main" {
 # Journaux du conteneur (CloudWatch Logs)
 resource "aws_cloudwatch_log_group" "app" {
   name              = "/ecs/university-students-app"
-  retention_in_days = 7
+  retention_in_days = 14 # phase 7 : 2 semaines pour analyser un incident (cout negligeable)
 }
 
 # --- Instances du cluster ---

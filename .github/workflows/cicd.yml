@@ -21,14 +21,14 @@ on:
       - "app/**"
       - "loadtest/**"
       - ".github/workflows/cicd.yml"
-      - ".github/scripts/**"
+      - ".github/scripts/verifier-aws.sh"
   pull_request:
     branches: [main]
     paths:
       - "app/**"
       - "loadtest/**"
       - ".github/workflows/cicd.yml"
-      - ".github/scripts/**"
+      - ".github/scripts/verifier-aws.sh"
   workflow_dispatch: # bouton "Run workflow" (demo, ou apres un Start Lab)
 
 permissions:
@@ -90,7 +90,7 @@ jobs:
             --data-urlencode "address=1 rue du Test" \
             --data-urlencode "city=Paris" \
             --data-urlencode "state=IDF" \
-            --data-urlencode "email=ayoub@supduvanci.com" \
+            --data-urlencode "email=ci-test@example.com" \
             --data-urlencode "phone=0612345678")
           echo "POST /supplier-add -> $code"
           test "$code" = 302
