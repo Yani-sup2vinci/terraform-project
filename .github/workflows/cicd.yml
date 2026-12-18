@@ -21,14 +21,14 @@ on:
       - "app/**"
       - "loadtest/**"
       - ".github/workflows/cicd.yml"
-      - ".github/scripts/**"
+      - ".github/scripts/verifier-aws.sh"
   pull_request:
     branches: [main]
     paths:
       - "app/**"
       - "loadtest/**"
       - ".github/workflows/cicd.yml"
-      - ".github/scripts/**"
+      - ".github/scripts/verifier-aws.sh"
   workflow_dispatch: # bouton "Run workflow" (demo, ou apres un Start Lab)
 
 permissions:

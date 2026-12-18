@@ -16,7 +16,7 @@ Toute l'infrastructure est décrite en **Terraform** et déployée dans un labo 
 | **4** | **Packaging** : image Docker, stockée dans **Amazon ECR**, testée en local puis sur une EC2 | `app/` (dont `app/Dockerfile`), `ecr.tf`, `docker-server.tf`, `UserdataScript-docker.sh`, `security.tf` (`docker_sg`) |
 | **5** | **Pipeline CI/CD** (GitHub Actions) : build + test, push de l'image dans ECR, déploiement sans coupure sur l'ASG, test de charge | `.github/workflows/cicd.yml`, `loadtest/load-test.js`, `app.tf` (l'ASG lance l'image Docker), `ecr.tf` (politique de rétention) |
 | **6** | **Orchestrateur** : l'application tourne sur **Amazon ECS (EC2)** | `ecs.tf` (cluster, ASG d'instances ECS, définition de tâche, service). Remplace `app.tf`. Le pipeline (`cicd.yml`) déploie avec ECS. |
-| 7 | Améliorations (monitoring, authentification…) | *à venir* |
+| **7** | **Amélioration : CI/CD du code Terraform** (GitHub Actions + HCP Terraform) : format, validation et rapport de sécurité Checkov, plan sur chaque PR, apply automatique sur `main` avec garde-fou contre les suppressions | `.github/workflows/terraform.yml`, `.github/scripts/terraform-masque.sh` |
 
 > Les scripts de démarrage fournis par AWS (`UserdataScript-phase-2.sh` pour notre phase 1, `UserdataScript-phase-3.sh` pour notre phase 2) ont été retirés. Depuis la phase 5, **toutes** les instances lancent l'image Docker avec `UserdataScript-docker.sh`.
 
@@ -89,6 +89,8 @@ VPC 10.0.0.0/16 ───┼─────────────────�
 | `UserdataScript-docker.sh` | Script de démarrage : installe Docker et lance l'image ECR (EC2 Docker **et** instances de l'ASG) |
 | `.github/workflows/cicd.yml` | **Phase 5** : pipeline CI/CD GitHub Actions (4 jobs) |
 | `loadtest/load-test.js` | **Phase 5** : scénario du test de charge (k6) |
+| `.github/workflows/terraform.yml` | **Phase 7** : pipeline CI/CD du code Terraform (qualité, plan sur les PR, apply sur `main`) |
+| `.github/scripts/terraform-masque.sh` | **Phase 7** : lance `terraform` en masquant l'e-mail et le numéro de compte AWS dans les journaux publics |
 | `.terraformignore` | Fichiers **non envoyés** à HCP Terraform (`.env`, state, `node_modules`…) |
 
 ---
@@ -146,6 +148,8 @@ Le state est stocké dans HCP Terraform (organisation `devops-casa`, projet « P
 > 2. `~/.aws/credentials` (`cp .env ~/.aws/credentials`) ;
 > 3. les 3 variables du workspace HCP `iac-project` ;
 > 4. les 3 secrets GitHub du pipeline (phase 5) : **Settings → Secrets and variables → Actions**.
+>
+> Le jeton HCP du pipeline Terraform (secret `TF_API_TOKEN`, phase 7) ne dépend pas du labo : il n'est à refaire qu'à sa date d'expiration.
 
 ### 3. Lancer Terraform
 
@@ -548,6 +552,103 @@ Puis ouvrir `app_url` et `app_url/students/`.
 
 ---
 
+## Phase 7 : CI/CD du code Terraform
+
+Amélioration choisie : on ne lance plus `terraform apply` depuis son Mac pour modifier l'infrastructure partagée. Chaque modification passe par une pull request :
+- le code est vérifié automatiquement ;
+- le plan est affiché dans la PR ;
+- la fusion dans `main` l'applique.
+
+```
+PR vers main ──► 1. Qualité ──► 2. Plan (simulation dans HCP)            → résultat lisible dans la PR
+merge main   ──► 1. Qualité ──► 3. Apply : plan → garde-fou → apply       → infrastructure à jour
+```
+
+### Le pipeline (`.github/workflows/terraform.yml`)
+
+| Job | Quand | Ce qu'il fait |
+|---|---|---|
+| **1. Qualité** | PR et `main`, sans aucun secret | `terraform fmt -check` (format). `terraform init -backend=false` puis `terraform validate` (syntaxe et références). **Checkov** : rapport de sécurité, qui ne bloque pas le pipeline (voir plus bas). |
+| **2. Plan** | PR (branches du dépôt) | `terraform plan` dans HCP Terraform : une simulation, qui **ne modifie rien**. Le résumé (`Plan: X to add, Y to change, Z to destroy` + lien vers l'exécution HCP) s'affiche en haut de la page du job. |
+| **3. Apply** | Push sur `main`, ou **Run workflow** | `terraform plan`, puis le **garde-fou**, puis `terraform apply -auto-approve`. S'il n'y a aucun changement, rien n'est appliqué. |
+
+Le pipeline ne se lance que si un fichier d'infrastructure change : `*.tf`, `.terraform.lock.hcl`, `.terraformignore`, `UserdataScript-*.sh`, le workflow ou son script. Le pipeline de l'application (`cicd.yml`) reste séparé.
+
+**Où tourne Terraform ?** Pas dans GitHub. `plan` et `apply` s'exécutent **dans HCP Terraform** (workspace `iac-project`), comme depuis nos Mac, avec les identifiants AWS du workspace. GitHub n'a donc **aucun identifiant AWS** pour Terraform : il a seulement un jeton HCP (`TF_API_TOKEN`). Avantages :
+- le state reste au même endroit ;
+- HCP verrouille le workspace : jamais deux applies en même temps ;
+- chaque exécution est gardée dans l'historique d'HCP.
+
+**Garde-fou contre les suppressions.** L'apply est automatique, sauf si le plan **supprime ou remplace** au moins une ressource (`N to destroy` supérieur à 0). Dans ce cas, le job s'arrête **avant** l'apply, avec le message « Le plan supprime N ressource(s) ». Une suppression peut faire perdre des données (RDS). Il faut donc :
+1. lire le plan ;
+2. relancer à la main : **Actions → Terraform → Run workflow**, branche `main`, case **`autoriser_suppressions`** cochée.
+
+**Journaux publics.** Le dépôt est public, et une erreur AWS peut afficher l'ARN de la session du labo, qui contient l'e-mail de l'étudiant.
+- Les commandes `plan` et `apply` passent donc par `.github/scripts/terraform-masque.sh`, qui remplace par `***` les e-mails et les numéros de compte AWS (12 chiffres).
+- Le détail complet reste visible dans HCP, réservé aux membres de l'organisation.
+
+### Configuration (une seule fois)
+
+1. **Jeton HCP** :
+   - va sur app.terraform.io → avatar → **Account settings → Tokens → Create an API token** ;
+   - description : `github-actions`, expiration : 30 jours ;
+   - copie le jeton : il n'est affiché qu'une fois.
+2. **Secret GitHub** : **Settings → Secrets and variables → Actions → New repository secret**, nom `TF_API_TOKEN`, valeur : le jeton.
+3. **Conseillé : protéger `main`** :
+   - **Settings → Rules → Rulesets → New branch ruleset**, cible `main` ;
+   - coche **Require status checks to pass**, puis ajoute « 1. Qualite (format, validation, securite) » et « 2. Plan (simulation dans HCP Terraform) ».
+
+   Comme l'apply est automatique, c'est la relecture du plan dans la PR qui sert de contrôle.
+
+Les identifiants AWS restent dans les variables du workspace HCP (voir « Déploiement ») : après un Start Lab, on les met à jour comme d'habitude.
+
+### Au quotidien
+
+1. Créer une branche, modifier les `.tf`, lancer `terraform fmt -recursive`, pousser, ouvrir une PR.
+2. Dans la PR, vérifier que les jobs 1 et 2 sont verts. Ouvrir le job **2. Plan** et lire le résumé. Le plan complet est dans le journal du job et dans HCP.
+3. Fusionner : le job **3. Apply** applique les changements. Vérifier qu'il est vert.
+
+Un `terraform plan` en local reste possible, et utile avant de pousser. En revanche, on évite les `terraform apply` en local : c'est le rôle du pipeline.
+
+Si une PR change à la fois l'app et l'infrastructure, les deux pipelines tournent en parallèle : la nouvelle image peut être déployée avant la fin de l'apply.
+
+### Démonstration
+
+La PR de la phase 7 contient un petit changement réel : dans `ecs.tf`, la rétention des journaux CloudWatch de l'app passe de 7 à 14 jours.
+
+| Étape | Résultat attendu |
+|---|---|
+| PR ouverte | 1. Qualité ✅ et 2. Plan ✅, avec `Plan: 0 to add, 1 to change, 0 to destroy.` |
+| PR fusionnée | 3. Apply ✅, avec `Apply complete! Resources: 0 added, 1 changed, 0 destroyed.` |
+| Vérification | `aws logs describe-log-groups --log-group-name-prefix /ecs/university --query 'logGroups[0].retentionInDays'` affiche `14` |
+| **Run workflow** sans changement | « Aucun changement : rien a appliquer » |
+
+### Rapport de sécurité Checkov
+
+Checkov 3.4.15 donne **53 contrôles réussis et 43 à revoir**, sur 34 ressources. Le job n'échoue pas (`--soft-fail`) : c'est un état des lieux de départ. Les points relevés, et pourquoi on les accepte dans ce POC :
+
+| Points relevés | Pourquoi on les accepte ici | En production |
+|---|---|---|
+| ALB en HTTP, sans HTTPS (`CKV_AWS_2`, `CKV2_AWS_20`, `CKV_AWS_103`, `CKV_AWS_378`) | Pas de nom de domaine dans le labo, donc pas de certificat | Certificat ACM et redirection de HTTP vers HTTPS |
+| RDS : ni Multi-AZ, ni sauvegardes, ni protection contre la suppression, ni journaux, ni monitoring avancé, ni authentification IAM (`CKV_AWS_157`, `133`, `293`, `129`, `118`, `161`, `226`, `CKV2_AWS_60`) | POC à moindre coût, qu'on doit pouvoir détruire facilement | Multi-AZ, sauvegardes de 7 jours ou plus, `deletion_protection` |
+| Pas de chiffrement par une clé KMS dédiée pour ECR, le secret et les journaux (`CKV_AWS_136`, `149`, `158`) | Le chiffrement par défaut d'AWS est déjà actif. Une clé KMS coûte environ 1 $/mois chacune | Clés KMS gérées |
+| Réseau : SSH et HTTP ouverts à tous, sortie libre, IP publiques, groupe de sécurité par défaut, pas de flow logs, règles sans description (`CKV_AWS_24`, `260`, `382`, `130`, `88`, `CKV2_AWS_12`, `CKV2_AWS_11`, `CKV_AWS_23`) | Pas de NAT Gateway (environ 32 $/mois) : les instances ont besoin d'une IP publique. L'ALB doit être public | Subnets privés avec NAT ou endpoints VPC, Session Manager au lieu de SSH |
+| ALB : pas de WAF, pas de journaux d'accès, pas de protection contre la suppression, en-têtes invalides acceptés (`CKV2_AWS_28`, `CKV_AWS_91`, `150`, `131`) | Coût du WAF et simplicité du POC | WAF et journaux d'accès dans S3 |
+| ECS et EC2 : même rôle pour l'exécution et la tâche, système de fichiers modifiable, pas de Container Insights, IMDS avec 2 sauts, pas de monitoring détaillé, EBS (`CKV_AWS_249`, `336`, `65`, `341`, `126`, `135`, `8`) | AWS Academy impose `LabRole`. Les 2 sauts IMDS sont **nécessaires** pour que le conteneur lise le secret | Rôles séparés, Container Insights |
+| Divers : tags ECR modifiables, pas de rotation du secret, journaux gardés moins d'un an (`CKV_AWS_51`, `CKV2_AWS_57`, `CKV_AWS_338`) | Le déploiement utilise le tag `latest`. L'app ne lit le secret qu'au démarrage | Tags immuables (SHA du commit), rotation avec redémarrage des tâches |
+
+### Résultat de la phase 7
+
+| Besoin | Réponse |
+|---|---|
+| Vérifier le code d'infrastructure avant de l'appliquer | Job 1 : format, validation et rapport de sécurité, à chaque PR |
+| Savoir ce qui va changer avant de fusionner | Job 2 : plan HCP résumé dans la PR |
+| Déployer l'infrastructure sans action manuelle | Job 3 : apply automatique sur `main` |
+| Éviter une perte de données par erreur | Garde-fou : pas d'apply automatique si le plan supprime une ressource |
+| Aucun identifiant AWS dans GitHub pour Terraform, rien de personnel dans les journaux | Jeton HCP seulement, journaux masqués |
+
+---
+
 ## Vérifications (démonstration)
 
 | Test | Commande / action | Résultat attendu |
@@ -569,6 +670,8 @@ Puis ouvrir `app_url` et `app_url/students/`.
 | Image poussée par le pipeline | `aws ecr list-images --repository-name university-students-app` | un tag égal au SHA court du commit |
 | Déploiement sans coupure | rafraîchir `app_url` pendant le job **3. deploy** | la page répond toujours |
 | Test de charge | résumé k6 du job **4. load-test** | seuils ✓ (`http_req_failed` < 1 %, p95 < 2 s) |
+| Pipeline Terraform sur une PR | onglet **Actions → Terraform**, ou bas de la PR | **1. Qualité** et **2. Plan** verts, résumé `Plan: …` affiché dans le job |
+| Apply automatique | fusion d'une PR qui modifie un `.tf` | **3. Apply** vert, exécution « Applied » dans HCP |
 
 ---
 
@@ -589,6 +692,8 @@ Puis ouvrir `app_url` et `app_url/students/`.
 | Déploiement sans coupure | On **double** les instances, on attend qu'elles soient saines, puis on revient au nombre initial en supprimant les plus anciennes : il y a toujours au moins 2 instances derrière l'ALB. (« Instance refresh » est interdit par AWS Academy.) |
 | Traçabilité des versions | Chaque image porte le **SHA du commit** ; `latest` désigne la dernière image déployée |
 | Connexion GitHub → AWS | Secrets GitHub avec les identifiants du labo. OIDC serait préférable, mais AWS Academy interdit de créer des rôles IAM |
+| CI/CD de l'infrastructure | GitHub Actions pilote HCP Terraform par la CLI, au lieu de relier le workspace au dépôt (mode « VCS » d'HCP). Ainsi, on garde `terraform plan` en local, on a un seul outil de CI pour l'app et l'infra, et on fait passer fmt, validate et Checkov avant le plan |
+| Pas d'apply sans contrôle | Plan dans chaque PR. L'apply sur `main` est automatique, mais seulement si rien n'est supprimé (garde-fou) |
 | Coûts | `t2.micro`, `db.t3.micro` mono-AZ, **pas de NAT Gateway**, pas de sauvegardes automatiques (POC) |
 
 ### Points d'attention dans le code
@@ -613,6 +718,7 @@ Puis ouvrir `app_url` et `app_url/students/`.
 | Secrets Manager (1 secret) | ~0,40 $ |
 | ECR (10 images au maximum, environ 100 Mo chacune) | ~0,10 $ |
 | GitHub Actions | 0 $ (gratuit pour un dépôt public) |
+| HCP Terraform | 0 $ (offre gratuite) |
 | **Total** | **~77 $ / mois** |
 
 Pistes d'économie : supprimer l'EC2 Docker une fois la phase 4 démontrée (−12 $), et l'ASG peut descendre à 1 instance hors période de pointe (mais on perd alors la redondance sur 2 AZ).
@@ -648,6 +754,12 @@ Pistes d'économie : supprimer l'EC2 Docker une fois la phase 4 démontrée (−
 | Pipeline, job 4 : seuil k6 non respecté (✗) | L'app est trop lente ou renvoie des erreurs sous charge : regarder les cibles du target group et le CPU des instances dans la console |
 | Le pipeline ne se lance pas après un push | Le push ne modifiait ni `app/`, ni `loadtest/`, ni le workflow (filtre `paths`) : utiliser **Run workflow** |
 | Erreurs `Too many connections` sur RDS | L'app ne ferme pas ses connexions MySQL : ne pas faire de test de charge sur `/students/` |
+| Pipeline Terraform : « Secret TF_API_TOKEN manquant », ou erreur `401 Unauthorized` / `Required token could not be found` pendant `terraform init` | Le jeton HCP est absent ou expiré : en créer un nouveau (**Account settings → Tokens**) et mettre à jour le secret `TF_API_TOKEN` |
+| Pipeline Terraform : `ExpiredToken` ou `voc-cancel-cred` pendant le plan | Ce sont les identifiants AWS **du workspace HCP** : Start Lab, mettre à jour les 3 variables HCP, puis **Re-run jobs** |
+| Pipeline Terraform, job 1 : « Code mal formate » | Lancer `terraform fmt -recursive` en local, puis committer et pousser |
+| Pipeline Terraform, job 3 : « Le plan supprime N ressource(s) » | Le garde-fou s'est déclenché : lire le plan. Si la suppression est voulue, **Run workflow** (branche `main`) avec `autoriser_suppressions` coché. Sinon, corriger le code dans une nouvelle PR |
+| Pipeline Terraform : le plan reste longtemps « en attente » | Une autre exécution occupe le workspace HCP (apply local ou autre PR) : celle-ci passera ensuite. La file d'attente est visible dans HCP → **Runs** |
+| Le pipeline Terraform ne se lance pas | Le push ne modifiait aucun fichier d'infrastructure (filtre `paths`) : utiliser **Run workflow** |
 
 ---
 
@@ -677,6 +789,8 @@ git remote set-url origin https://github.com/devops-casa/terraform-project.git
 | `phase-4` | Packaging Docker + ECR (fusionnée par la PR #3) |
 | `fix/integration-main` | Corrections après fusion : bloc `cloud`, blocs `moved`, descriptions des SG, `docker_sg` (fusionnée par la PR #4) |
 | `phase-5` | Pipeline CI/CD GitHub Actions + l'ASG lance l'image Docker |
+| `phase-6` | Orchestrateur Amazon ECS (fusionnée par la PR #8) |
+| `phase-7-terraform-cicd` | Pipeline CI/CD du code Terraform |
 
 Pour commencer une nouvelle phase à partir de la dernière version de `main` :
 
@@ -697,7 +811,7 @@ git push -u origin phase-N
 
 Ensuite, sur GitHub : **Compare & pull request** vers `main`.
 
-> **Avant de fusionner une PR** : lancer `terraform plan` sur l'infrastructure existante, et pas seulement sur un labo vide. Un changement qui passe sur un labo neuf peut détruire des ressources sur une infrastructure déjà déployée (renommage d'une ressource, `count` ajouté, `description` de SG modifiée…).
+> **Avant de fusionner une PR** : lancer `terraform plan` sur l'infrastructure existante, et pas seulement sur un labo vide. Un changement qui passe sur un labo neuf peut détruire des ressources sur une infrastructure déjà déployée (renommage d'une ressource, `count` ajouté, `description` de SG modifiée…). Depuis la phase 7, le job **2. Plan** fait ce plan automatiquement dans chaque PR qui touche à l'infrastructure.
 >
 > **Ne pas désactiver le bloc `cloud`** dans `terraform.tf` : c'est lui qui relie le code au state de l'infrastructure.
 >
@@ -720,5 +834,9 @@ Ensuite, sur GitHub : **Compare & pull request** vers `main`.
 - Les identifiants du pipeline expirent à chaque session AWS Academy : en production, on utiliserait **OIDC** (rôle IAM assumé par GitHub, sans identifiants stockés).
 - Le test de charge ne couvre pas les pages qui utilisent la base, à cause de la fuite de connexions MySQL de l'app (voir la phase 5).
 - Le pipeline ne met pas à jour l'EC2 Docker de la phase 4 : c'est une machine de test, qu'on peut supprimer pour économiser environ 12 $/mois.
+- Pipeline Terraform (phase 7) :
+  - le jeton `TF_API_TOKEN` est un jeton **personnel** : il est lié au compte d'un membre de l'équipe et expire. Un jeton dédié au pipeline (jeton d'équipe) serait préférable ;
+  - Checkov est en mode rapport seulement. Une fois les points corrigés, ou acceptés explicitement avec `#checkov:skip`, on le rendrait bloquant ;
+  - l'apply refait son propre plan. Un changement fait entre-temps en dehors du pipeline (console AWS) serait donc aussi appliqué. Avec un plan sauvegardé (`terraform plan -out`, « saved plan » HCP), on appliquerait exactement le plan relu.
 - L'application utilise **AWS SDK for JavaScript v2**, dont le support est terminé. Passer à la v3 demanderait de modifier le code de l'app, ce que le sujet interdit.
 - Les instances de l'ASG sont dans des subnets **publics**, avec une IP publique, pour télécharger les paquets sans NAT Gateway (environ 32 $/mois de plus). Elles ne sont pas joignables directement en HTTP, puisque le port 80 n'est ouvert que depuis l'ALB. En production : subnets privés + NAT Gateway, ou endpoints VPC.
