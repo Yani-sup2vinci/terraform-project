@@ -87,3 +87,9 @@ variable "asg_desired_capacity" {
   type        = number
   default     = 2
 }
+
+variable "alert_email" {
+  description = "Adresse e-mail qui recoit les alertes CloudWatch (vide = pas d'abonnement)"
+  type        = string
+  default     = ""
+}

@@ -28,6 +28,13 @@ resource "aws_instance" "docker_server" {
 
   depends_on = [aws_secretsmanager_secret_version.db]
 
+  # Phase 7 : "most_recent" change d'AMI a chaque nouvelle image Ubuntu publiee, ce qui remplacerait
+  # l'instance a chaque plan (et bloquerait l'apply automatique du pipeline Terraform, garde-fou).
+  # On garde l'AMI de la creation ; pour passer a la nouvelle : terraform apply -replace=aws_instance.docker_server
+  lifecycle {
+    ignore_changes = [ami]
+  }
+
   tags = {
     Name = "university-docker-server"
   }

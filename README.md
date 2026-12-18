@@ -16,7 +16,7 @@ Toute l'infrastructure est décrite en **Terraform** et déployée dans un labo 
 | **4** | **Packaging** : image Docker, stockée dans **Amazon ECR**, testée en local puis sur une EC2 | `app/` (dont `app/Dockerfile`), `ecr.tf`, `docker-server.tf`, `UserdataScript-docker.sh`, `security.tf` (`docker_sg`) |
 | **5** | **Pipeline CI/CD** (GitHub Actions) : build + test, push de l'image dans ECR, déploiement sans coupure sur l'ASG, test de charge | `.github/workflows/cicd.yml`, `loadtest/load-test.js`, `app.tf` (l'ASG lance l'image Docker), `ecr.tf` (politique de rétention) |
 | **6** | **Orchestrateur** : l'application tourne sur **Amazon ECS (EC2)** | `ecs.tf` (cluster, ASG d'instances ECS, définition de tâche, service). Remplace `app.tf`. Le pipeline (`cicd.yml`) déploie avec ECS. |
-| **7** | **Amélioration : CI/CD du code Terraform** (GitHub Actions + HCP Terraform) : format, validation et rapport de sécurité Checkov, plan sur chaque PR, apply automatique sur `main` avec garde-fou contre les suppressions | `.github/workflows/terraform.yml`, `.github/scripts/terraform-masque.sh` |
+| **7** | **Améliorations** : (1) **surveillance** : alarmes CloudWatch, métrique tirée des logs, tableau de bord, alertes SNS ; (2) **CI/CD du code Terraform** (GitHub Actions + HCP Terraform) : format, validation et rapport de sécurité Checkov, plan sur chaque PR, apply automatique sur `main` avec garde-fou contre les suppressions | `monitoring.tf` ; `.github/workflows/terraform.yml`, `.github/scripts/terraform-masque.sh` |
 
 > Les scripts de démarrage fournis par AWS (`UserdataScript-phase-2.sh` pour notre phase 1, `UserdataScript-phase-3.sh` pour notre phase 2) ont été retirés. Depuis la phase 5, **toutes** les instances lancent l'image Docker avec `UserdataScript-docker.sh`.
 
@@ -552,9 +552,42 @@ Puis ouvrir `app_url` et `app_url/students/`.
 
 ---
 
-## Phase 7 : CI/CD du code Terraform
+## Phase 7 (1/2) : surveillance avec CloudWatch
 
-Amélioration choisie : on ne lance plus `terraform apply` depuis son Mac pour modifier l'infrastructure partagée. Chaque modification passe par une pull request :
+Objectif : savoir **quand** l'application ou la base a un problème, et **où** chercher, sans se connecter aux machines. Tout est dans `monitoring.tf`.
+
+| Élément | Rôle |
+|---|---|
+| Logs du conteneur | Envoyés dans CloudWatch Logs `/ecs/university-students-app` (phase 6, conservés 14 jours) |
+| Filtre de métrique `AppErrors` | Compte les lignes de log contenant `Error`, `error:` ou `echec` |
+| 8 alarmes | Erreurs 5xx de l'app, cibles non saines, latence > 1 s, CPU des instances > 80 %, CPU RDS > 80 %, connexions RDS > 45, stockage RDS < 2 Go, erreurs dans les logs |
+| Topic SNS `university-alerts` | Reçoit les changements d'état des alarmes. Un abonnement e-mail est créé si la variable `alert_email` est renseignée |
+| Tableau de bord `university-dashboard` | Requêtes, erreurs 5xx, temps de réponse (moyenne et p95), cibles saines, CPU, RDS, erreurs des logs, état des alarmes, 50 derniers logs |
+
+**Pourquoi surveiller les connexions RDS ?** L'application ouvre une connexion MySQL à chaque requête sans jamais la fermer (code fourni, non modifiable). Sur une `db.t3.micro`, la limite est d'environ 60 : l'alarme prévient avant que la base refuse les connexions.
+
+**Recevoir les alertes par e-mail** (facultatif) : dans HCP Terraform, workspace `iac-project` → **Variables** → ajouter `alert_email` en catégorie **Terraform variable**, puis lancer le pipeline Terraform (**Run workflow**). Cliquer ensuite sur le lien de confirmation reçu par e-mail. Ne pas utiliser `terraform apply -var alert_email=…` : le pipeline (phase 7, 2/2) ne connaît pas cette valeur et voudrait supprimer l'abonnement au passage suivant.
+
+```bash
+terraform output dashboard_url                            # ouvrir le tableau de bord
+aws cloudwatch describe-alarms --alarm-name-prefix university- --query "MetricAlarms[].[AlarmName,StateValue]" --output table
+```
+
+**Tester une alarme** (sans attendre une vraie panne) :
+
+```bash
+aws cloudwatch set-alarm-state --alarm-name university-alb-5xx --state-value ALARM --state-reason "test"
+```
+
+Elle repasse seule à `OK` à la prochaine évaluation. Pour la voir réagir à la charge, lancer le job `load-test` du pipeline et regarder le tableau de bord.
+
+**Limites** : alarmes évaluées toutes les 5 minutes (métriques EC2 de base), logs conservés 14 jours, pas de métriques par conteneur (Container Insights, payant).
+
+---
+
+## Phase 7 (2/2) : CI/CD du code Terraform
+
+Deuxième amélioration : on ne lance plus `terraform apply` depuis son Mac pour modifier l'infrastructure partagée. Chaque modification passe par une pull request :
 - le code est vérifié automatiquement ;
 - le plan est affiché dans la PR ;
 - la fusion dans `main` l'applique.
@@ -625,19 +658,19 @@ La PR de la phase 7 contient un petit changement réel : dans `ecs.tf`, la réte
 
 ### Rapport de sécurité Checkov
 
-Checkov 3.4.15 donne **53 contrôles réussis et 43 à revoir**, sur 34 ressources. Le job n'échoue pas (`--soft-fail`) : c'est un état des lieux de départ. Les points relevés, et pourquoi on les accepte dans ce POC :
+Checkov 3.4.15 donne **61 contrôles réussis et 44 à revoir**, sur 46 ressources. Le job n'échoue pas (`--soft-fail`) : c'est un état des lieux de départ. Les points relevés, et pourquoi on les accepte dans ce POC :
 
 | Points relevés | Pourquoi on les accepte ici | En production |
 |---|---|---|
 | ALB en HTTP, sans HTTPS (`CKV_AWS_2`, `CKV2_AWS_20`, `CKV_AWS_103`, `CKV_AWS_378`) | Pas de nom de domaine dans le labo, donc pas de certificat | Certificat ACM et redirection de HTTP vers HTTPS |
 | RDS : ni Multi-AZ, ni sauvegardes, ni protection contre la suppression, ni journaux, ni monitoring avancé, ni authentification IAM (`CKV_AWS_157`, `133`, `293`, `129`, `118`, `161`, `226`, `CKV2_AWS_60`) | POC à moindre coût, qu'on doit pouvoir détruire facilement | Multi-AZ, sauvegardes de 7 jours ou plus, `deletion_protection` |
-| Pas de chiffrement par une clé KMS dédiée pour ECR, le secret et les journaux (`CKV_AWS_136`, `149`, `158`) | Le chiffrement par défaut d'AWS est déjà actif. Une clé KMS coûte environ 1 $/mois chacune | Clés KMS gérées |
+| Pas de chiffrement par une clé KMS dédiée pour ECR, le secret, les journaux et le topic SNS des alertes (`CKV_AWS_136`, `149`, `158`, `26`) | Le chiffrement par défaut d'AWS est déjà actif. Une clé KMS coûte environ 1 $/mois chacune | Clés KMS gérées |
 | Réseau : SSH et HTTP ouverts à tous, sortie libre, IP publiques, groupe de sécurité par défaut, pas de flow logs, règles sans description (`CKV_AWS_24`, `260`, `382`, `130`, `88`, `CKV2_AWS_12`, `CKV2_AWS_11`, `CKV_AWS_23`) | Pas de NAT Gateway (environ 32 $/mois) : les instances ont besoin d'une IP publique. L'ALB doit être public | Subnets privés avec NAT ou endpoints VPC, Session Manager au lieu de SSH |
 | ALB : pas de WAF, pas de journaux d'accès, pas de protection contre la suppression, en-têtes invalides acceptés (`CKV2_AWS_28`, `CKV_AWS_91`, `150`, `131`) | Coût du WAF et simplicité du POC | WAF et journaux d'accès dans S3 |
 | ECS et EC2 : même rôle pour l'exécution et la tâche, système de fichiers modifiable, pas de Container Insights, IMDS avec 2 sauts, pas de monitoring détaillé, EBS (`CKV_AWS_249`, `336`, `65`, `341`, `126`, `135`, `8`) | AWS Academy impose `LabRole`. Les 2 sauts IMDS sont **nécessaires** pour que le conteneur lise le secret | Rôles séparés, Container Insights |
 | Divers : tags ECR modifiables, pas de rotation du secret, journaux gardés moins d'un an (`CKV_AWS_51`, `CKV2_AWS_57`, `CKV_AWS_338`) | Le déploiement utilise le tag `latest`. L'app ne lit le secret qu'au démarrage | Tags immuables (SHA du commit), rotation avec redémarrage des tâches |
 
-### Résultat de la phase 7
+### Résultat de la CI/CD Terraform
 
 | Besoin | Réponse |
 |---|---|
@@ -703,6 +736,7 @@ Checkov 3.4.15 donne **53 contrôles réussis et 43 à revoir**, sur 34 ressourc
 - `recovery_window_in_days = 0` : sinon le nom `Mydbsecret` reste bloqué plusieurs jours après un `destroy`.
 - Si l'application ne peut pas lire le secret, elle se rabat **sans erreur visible** sur `localhost`, et les variables `APP_DB_*` sont écrasées par ce repli.
 - **Blocs `moved` (`main.tf`)** : en phase 3, `aws_subnet.public_subnet` est passé de 1 à 2 exemplaires (`count = 2`), donc son adresse dans le state est devenue `public_subnet[0]`. Sans `moved`, Terraform voudrait **détruire et recréer** le subnet existant, avec les EC2 qu'il contient. Ces blocs n'ont aucun effet sur une infrastructure créée de zéro.
+- **`ignore_changes = [ami]` sur l'EC2 Docker** (`docker-server.tf`) : l'AMI Ubuntu est cherchée avec `most_recent`. Sans cette règle, chaque nouvelle image publiée par Canonical ferait **remplacer** l'instance au plan suivant, et le garde-fou du pipeline Terraform bloquerait l'apply automatique. Pour passer volontairement à la nouvelle image : `terraform apply -replace=aws_instance.docker_server`.
 - **Ne pas modifier la `description` d'un security group déjà déployé** : sur AWS, ce champ force la **recréation** du SG. Pour `db_sg`, attaché à RDS, l'apply resterait bloqué (`DependencyViolation`). On peut par contre modifier librement les règles et leurs descriptions.
 
 ---
@@ -735,6 +769,7 @@ Pistes d'économie : supprimer l'EC2 Docker une fois la phase 4 démontrée (−
 | Le plan affiche `-/+` (« must be replaced ») sur un security group, ou l'apply reste bloqué sur `DependencyViolation` | La `description` du SG a été modifiée : remettre l'ancienne valeur |
 | `docker_url` ne répond pas, alors que le conteneur tourne | L'EC2 Docker doit porter `docker_sg` (port 80 public) : `app_sg` n'accepte le port 80 que depuis l'ALB |
 | `app_url` (ALB) renvoie `502` ou `503` juste après l'`apply` | Les instances de l'ASG démarrent encore : attendre environ 5 minutes que les cibles passent `healthy` |
+| Plan en erreur avec `AccountIDs mismatch`, `is not a valid load balancer ARN` ou `no resource-based policy allows`, et des « Drift detected (delete) » partout | Le state du workspace contient les ressources d'**un autre compte AWS** que celui des variables HCP (state d'un autre labo poussé dans `iac-project`). Ne **pas** faire d'apply. Retrouver la bonne version dans HCP → **States**, la télécharger, lui donner le `lineage` du state actuel et un `serial` plus grand, puis `terraform state push <fichier>`. Si le workspace reste verrouillé après un échec : `terraform force-unlock devops-casa/iac-project` |
 | `terraform init` ne trouve plus le state, ou le plan veut tout recréer | Le bloc `cloud` de `terraform.tf` a été mis en commentaire : le réactiver |
 | La page « Students » affiche « There was an error » | Dans l'ordre : table absente (`sudo docker logs students-app 2>&1 \| grep init-db` doit afficher `table students prete`), puis secret non lu (`Secrets not found` dans le log), puis règle de SG |
 | Journal : `[init-db] base pas encore prete (essai …)` en boucle | Le conteneur n'arrive pas à joindre RDS : vérifier que l'instance porte `app_sg` et que RDS est `available`. Après 30 essais, le conteneur s'arrête et Docker le relance (`--restart always`) |
@@ -816,6 +851,8 @@ Ensuite, sur GitHub : **Compare & pull request** vers `main`.
 > **Ne pas désactiver le bloc `cloud`** dans `terraform.tf` : c'est lui qui relie le code au state de l'infrastructure.
 >
 > **Un seul labo par workspace** : avant de lancer `terraform apply`, vérifier que les variables AWS du workspace HCP sont bien celles du labo qui contient l'infrastructure. Pour tester dans un autre labo, créer un autre workspace.
+>
+> **Ne jamais faire `terraform state push` dans `iac-project`** avec le state d'un autre workspace ou d'un autre labo : Terraform ne retrouverait plus l'infrastructure (c'est arrivé le 17/12, voir « Dépannage »). L'infrastructure officielle est dans **un seul** labo, celui dont les identifiants sont dans les variables du workspace ; pour tester dans son propre labo, chacun utilise **son propre workspace**.
 
 ---
 
